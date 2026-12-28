@@ -1,0 +1,33 @@
+
+name: Extract ReelNest Source
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract Android project
+        run: |
+          mkdir -p extracted
+          unzip -o 'ReelNest_Android_v1.2.0(1).zip' -d extracted
+          if [ -d extracted/ReelNest_Android_v1.2.0 ]; then
+            cp -a extracted/ReelNest_Android_v1.2.0/. .
+          else
+            cp -a extracted/. .
+          fi
+
+      - name: Commit extracted files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "Extract ReelNest Android source"
+          git push
