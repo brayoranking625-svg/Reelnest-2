@@ -2,9 +2,11 @@
 package com.reelnest.app
 
 import android.os.Bundle
+import android.content.Context
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -15,394 +17,513 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
-private val Ink = Color(0xFF090B14)
-private val Panel = Color(0xFF171B2A)
-private val Violet = Color(0xFF8B5CF6)
-private val Cyan = Color(0xFF27D7D0)
+private const val CINEMETA = "https://v3-cinemeta.strem.io"
 
 data class CatalogItem(
     val id: String,
-    val title: String,
     val type: String,
-    val year: String,
-    val description: String,
-    val poster: String
+    val name: String,
+    val year: String = "",
+    val poster: String = "",
+    val description: String = "",
+    val rating: String = "",
+    val genres: List<String> = emptyList()
 )
 
-private const val CINEMETA = "https://v3-cinemeta.strem.io"
+private fun parseItem(obj: JSONObject, type: String): CatalogItem {
+    val genresArray = obj.optJSONArray("genres") ?: JSONArray()
+    val genres = (0 until genresArray.length()).map {
+        genresArray.optString(it)
+    }
 
-suspend fun fetchCatalog(
+    return CatalogItem(
+        id = obj.optString("id"),
+        type = obj.optString("type", type),
+        name = obj.optString("name", "Unknown title"),
+        year = obj.optString("year"),
+        poster = obj.optString("poster"),
+        description = obj.optString("description"),
+        rating = obj.optString("imdbRating"),
+        genres = genres
+    )
+}
+
+private suspend fun fetchCatalog(
     type: String,
     search: String = ""
 ): List<CatalogItem> = withContext(Dispatchers.IO) {
-
-    val path = if (search.isBlank()) {
-        "/catalog/$type/top.json"
-    } else {
-        "/catalog/$type/top/search=${URLEncoder.encode(search, "UTF-8")}.json"
-    }
-
-    val connection = URL("$CINEMETA$path").openConnection()
-        as HttpURLConnection
-
     try {
+        val searchPart = if (search.isNotBlank()) {
+            "/search=${URLEncoder.encode(search, "UTF-8")}"
+        } else ""
+
+        val url = URL("$CINEMETA/catalog/$type/top$searchPart.json")
+        val connection = url.openConnection() as HttpURLConnection
         connection.connectTimeout = 15000
         connection.readTimeout = 15000
-        connection.requestMethod = "GET"
-        connection.setRequestProperty("Accept", "application/json")
+        connection.setRequestProperty("User-Agent", "ReelNest Android")
 
         val response = connection.inputStream.bufferedReader().use {
             it.readText()
         }
-
-        val array = JSONObject(response).optJSONArray("metas")
-            ?: return@withContext emptyList()
-
-        buildList {
-            for (i in 0 until array.length()) {
-                val item = array.optJSONObject(i) ?: continue
-
-                add(
-                    CatalogItem(
-                        id = item.optString("id"),
-                        title = item.optString("name", "Unknown title"),
-                        type = item.optString("type", type),
-                        year = item.optString("year", ""),
-                        description = item.optString(
-                            "description",
-                            "No description available."
-                        ),
-                        poster = item.optString("poster", "")
-                    )
-                )
-            }
-        }
-    } finally {
         connection.disconnect()
+
+        val metas = JSONObject(response).optJSONArray("metas")
+            ?: JSONArray()
+
+        (0 until metas.length()).mapNotNull { index ->
+            val item = parseItem(metas.getJSONObject(index), type)
+            if (item.id.isNotBlank()) item else null
+        }
+    } catch (e: Exception) {
+        emptyList()
     }
+}
+
+private suspend fun fetchDetails(item: CatalogItem): CatalogItem? =
+    withContext(Dispatchers.IO) {
+        try {
+            val url = URL("$CINEMETA/meta/${item.type}/${item.id}.json")
+            val connection = url.openConnection() as HttpURLConnection
+            connection.connectTimeout = 15000
+            connection.readTimeout = 15000
+
+            val response = connection.inputStream.bufferedReader().use {
+                it.readText()
+            }
+            connection.disconnect()
+
+            val meta = JSONObject(response).optJSONObject("meta")
+                ?: return@withContext null
+
+            parseItem(meta, item.type)
+        } catch (e: Exception) {
+            null
+        }
+    }
+
+private fun loadSaved(context: Context): List<CatalogItem> {
+    return try {
+        val stored = context.getSharedPreferences(
+            "reelnest",
+            Context.MODE_PRIVATE
+        ).getString("saved", "[]") ?: "[]"
+
+        val array = JSONArray(stored)
+        (0 until array.length()).map {
+            val obj = array.getJSONObject(it)
+            parseItem(obj, obj.optString("type", "movie"))
+        }
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+private fun saveList(context: Context, list: List<CatalogItem>) {
+    val array = JSONArray()
+    list.forEach { item ->
+        val obj = JSONObject()
+        obj.put("id", item.id)
+        obj.put("type", item.type)
+        obj.put("name", item.name)
+        obj.put("year", item.year)
+        obj.put("poster", item.poster)
+        obj.put("description", item.description)
+        obj.put("imdbRating", item.rating)
+
+        val genres = JSONArray()
+        item.genres.forEach { genres.put(it) }
+        obj.put("genres", genres)
+
+        array.put(obj)
+    }
+
+    context.getSharedPreferences("reelnest", Context.MODE_PRIVATE)
+        .edit()
+        .putString("saved", array.toString())
+        .apply()
 }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        setContent { ReelNestApp() }
+        setContent {
+            ReelNestApp()
+        }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReelNestApp() {
-    var selected by remember { mutableStateOf("Home") }
-    var category by remember { mutableStateOf("All") }
-    var query by remember { mutableStateOf("") }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val background = Color(0xFF101014)
+    val surface = Color(0xFF1D1D25)
+    val accent = Color(0xFFE50935)
+
+    var tab by remember { mutableStateOf("Home") }
     var movies by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
-    var saved by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
+    var series by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
+    var results by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
+    var saved by remember { mutableStateOf(loadSaved(context)) }
+    var query by remember { mutableStateOf("") }
+    var selected by remember { mutableStateOf<CatalogItem?>(null) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
 
-    val scope = rememberCoroutineScope()
-
-    fun load(type: String, search: String = "") {
-        scope.launch {
-            loading = true
-            error = ""
-            try {
-                movies = when (type) {
-                    "all" -> fetchCatalog("movie", search) +
-                            fetchCatalog("series", search)
-                    else -> fetchCatalog(type, search)
-                }
-                if (movies.isEmpty()) {
-                    error = "No titles found. Try again."
-                }
-            } catch (e: Exception) {
-                error = "Could not connect to Cinemeta. Check your internet and retry."
-            } finally {
-                loading = false
-            }
-        }
-    }
-
-    LaunchedEffect(selected) {
-        when (selected) {
-            "Home", "Discover" -> load("all")
-            "Movies" -> load("movie")
-            "Series" -> load("series")
-            "Search" -> {
-                movies = emptyList()
-                error = ""
-            }
-            "My List", "Settings" -> Unit
-        }
+    LaunchedEffect(Unit) {
+        loading = true
+        movies = fetchCatalog("movie")
+        series = fetchCatalog("series")
+        loading = false
     }
 
     MaterialTheme(
         colorScheme = darkColorScheme(
-            background = Ink,
-            surface = Panel,
-            primary = Violet,
-            secondary = Cyan
+            background = background,
+            surface = surface,
+            primary = accent,
+            onBackground = Color.White,
+            onSurface = Color.White
         )
     ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = Ink
-        ) {
-            Column(Modifier.fillMaxSize()) {
+        Scaffold(
+            containerColor = background,
+            bottomBar = {
+                if (selected == null) {
+                    NavigationBar(
+                        containerColor = Color(0xFF181820)
+                    ) {
+                        val tabs = listOf(
+                            "Home", "Discover", "Search",
+                            "My List", "Add-ons", "Settings"
+                        )
+                        val icons = listOf(
+                            Icons.Default.Home,
+                            Icons.Default.Explore,
+                            Icons.Default.Search,
+                            Icons.Default.Favorite,
+                            Icons.Default.Extension,
+                            Icons.Default.Settings
+                        )
 
-                Row(
-                    Modifier.fillMaxWidth().padding(18.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "REEL",
-                        color = Color.White,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Black
-                    )
-                    Text(
-                        "NEST",
-                        color = Cyan,
-                        fontSize = 24.sp,
-                        fontWeight = FontWeight.Black
-                    )
-                    Spacer(Modifier.weight(1f))
-                    Text("CINEMETA", color = Cyan, fontSize = 10.sp)
-                }
-
-                Box(Modifier.weight(1f)) {
-                    when (selected) {
-                        "Home", "Discover", "Movies", "Series" -> {
-                            CatalogScreen(
-                                selected,
-                                category,
-                                { category = it },
-                                movies,
-                                saved,
-                                loading,
-                                error,
-                                { load(if (selected == "Home" || selected == "Discover") "all" else if (selected == "Movies") "movie" else "series") },
-                                { item ->
-                                    saved = if (saved.contains(item)) {
-                                        saved - item
-                                    } else {
-                                        saved + item
-                                    }
+                        tabs.forEachIndexed { index, name ->
+                            NavigationBarItem(
+                                selected = tab == name,
+                                onClick = { tab = name },
+                                icon = {
+                                    Icon(icons[index], contentDescription = name)
+                                },
+                                label = {
+                                    Text(name, fontSize = 9.sp)
                                 }
                             )
                         }
+                    }
+                }
+            }
+        ) { padding ->
+
+            if (selected != null) {
+                DetailScreen(
+                    item = selected!!,
+                    accent = accent,
+                    saved = saved.any {
+                        it.id == selected!!.id && it.type == selected!!.type
+                    },
+                    onBack = { selected = null },
+                    onSave = {
+                        val item = selected!!
+                        val exists = saved.any {
+                            it.id == item.id && it.type == item.type
+                        }
+
+                        saved = if (exists) {
+                            saved.filterNot {
+                                it.id == item.id && it.type == item.type
+                            }
+                        } else {
+                            saved + item
+                        }
+                        saveList(context, saved)
+                    },
+                    modifier = Modifier.padding(padding)
+                )
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(padding)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 18.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            "R",
+                            color = accent,
+                            fontSize = 38.sp,
+                            fontWeight = FontWeight.Black
+                        )
+                        Spacer(Modifier.width(9.dp))
+                        Text(
+                            "ReelNest",
+                            fontSize = 25.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+
+                    when (tab) {
+                        "Home" -> {
+                            LazyColumn(
+                                modifier = Modifier.fillMaxSize(),
+                                contentPadding = PaddingValues(16.dp)
+                            ) {
+                                item {
+                                    Text(
+                                        "Discover something amazing.",
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(Modifier.height(18.dp))
+                                    Text(
+                                        "Popular Movies",
+                                        fontSize = 19.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                }
+
+                                items(movies.take(12)) { item ->
+                                    CatalogCard(item) {
+                                        selected = item
+                                        scope.launch {
+                                            fetchDetails(item)?.let {
+                                                selected = it
+                                            }
+                                        }
+                                    }
+                                }
+
+                                item {
+                                    Spacer(Modifier.height(16.dp))
+                                    Text(
+                                        "Popular Series",
+                                        fontSize = 19.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Spacer(Modifier.height(10.dp))
+                                }
+
+                                items(series.take(12)) { item ->
+                                    CatalogCard(item) {
+                                        selected = item
+                                        scope.launch {
+                                            fetchDetails(item)?.let {
+                                                selected = it
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        "Discover" -> {
+                            var filter by remember {
+                                mutableStateOf("All")
+                            }
+                            Column {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    listOf("All", "Movies", "Series").forEach {
+                                        FilterChip(
+                                            selected = filter == it,
+                                            onClick = { filter = it },
+                                            label = { Text(it) }
+                                        )
+                                    }
+                                }
+
+                                val list = when (filter) {
+                                    "Movies" -> movies
+                                    "Series" -> series
+                                    else -> movies + series
+                                }
+
+                                LazyColumn(
+                                    contentPadding = PaddingValues(12.dp)
+                                ) {
+                                    items(list) { item ->
+                                        CatalogCard(item) {
+                                            selected = item
+                                            scope.launch {
+                                                fetchDetails(item)?.let {
+                                                    selected = it
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         "Search" -> {
-                            Column {
-                                SectionTitle("Search ReelNest")
+                            Column(
+                                modifier = Modifier.padding(16.dp)
+                            ) {
+                                Text(
+                                    "Find your next watch",
+                                    fontSize = 21.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(Modifier.height(12.dp))
+
                                 OutlinedTextField(
                                     value = query,
                                     onValueChange = { query = it },
-                                    modifier = Modifier.fillMaxWidth()
-                                        .padding(horizontal = 16.dp),
-                                    placeholder = { Text("Search movies or series...") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    placeholder = { Text("Search movies or series") },
                                     singleLine = true,
-                                    leadingIcon = {
-                                        Icon(Icons.Default.Search, null)
+                                    trailingIcon = {
+                                        IconButton(onClick = {
+                                            scope.launch {
+                                                loading = true
+                                                error = ""
+                                                results =
+                                                    fetchCatalog("movie", query) +
+                                                    fetchCatalog("series", query)
+                                                loading = false
+                                                if (results.isEmpty()) {
+                                                    error = "No results found. Try another title."
+                                                }
+                                            }
+                                        }) {
+                                            Icon(
+                                                Icons.Default.Search,
+                                                contentDescription = "Search"
+                                            )
+                                        }
                                     }
                                 )
 
-                                Button(
-                                    onClick = { load("movie", query) },
-                                    modifier = Modifier.fillMaxWidth()
-                                        .padding(horizontal = 16.dp, vertical = 8.dp)
-                                ) {
-                                    Text("Search movies")
+                                Spacer(Modifier.height(12.dp))
+
+                                if (loading) {
+                                    CircularProgressIndicator()
                                 }
 
-                                Button(
-                                    onClick = { load("series", query) },
-                                    modifier = Modifier.fillMaxWidth()
-                                        .padding(horizontal = 16.dp)
-                                ) {
-                                    Text("Search series")
-                                }
+                                Text(error, color = accent)
 
-                                CatalogResults(
-                                    movies,
-                                    saved,
-                                    loading,
-                                    error,
-                                    { item ->
-                                        saved = if (saved.contains(item)) {
-                                            saved - item
-                                        } else {
-                                            saved + item
+                                LazyColumn {
+                                    items(results) { item ->
+                                        CatalogCard(item) {
+                                            selected = item
+                                            scope.launch {
+                                                fetchDetails(item)?.let {
+                                                    selected = it
+                                                }
+                                            }
                                         }
-                                    },
-                                    { load("movie", query) }
-                                )
+                                    }
+                                }
                             }
                         }
 
                         "My List" -> {
-                            Column {
-                                SectionTitle("My List")
-                                if (saved.isEmpty()) {
-                                    Text(
-                                        "Your watchlist is empty.",
-                                        color = Color.LightGray,
-                                        modifier = Modifier.padding(20.dp)
-                                    )
-                                } else {
-                                    CatalogResults(
-                                        saved,
-                                        saved,
-                                        false,
-                                        "",
-                                        { item -> saved = saved - item },
-                                        {}
-                                    )
+                            if (saved.isEmpty()) {
+                                EmptyMessage("Your list is empty. Save movies and series to find them here.")
+                            } else {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(12.dp)
+                                ) {
+                                    items(saved) { item ->
+                                        CatalogCard(item) {
+                                            selected = item
+                                            scope.launch {
+                                                fetchDetails(item)?.let {
+                                                    selected = it
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        "Settings" -> SettingsPage()
-                    }
-                }
-
-                NavigationBar(containerColor = Panel) {
-                    listOf(
-                        "Home", "Discover", "Search", "My List", "Settings"
-                    ).forEach { tab ->
-                        NavigationBarItem(
-                            selected = selected == tab,
-                            onClick = { selected = tab },
-                            icon = {
-                                Icon(
-                                    when (tab) {
-                                        "Home" -> Icons.Default.Home
-                                        "Discover" -> Icons.Default.Explore
-                                        "Search" -> Icons.Default.Search
-                                        "My List" -> Icons.Default.Bookmark
-                                        else -> Icons.Default.Settings
-                                    },
-                                    contentDescription = tab
+                        "Add-ons" -> {
+                            Column(
+                                modifier = Modifier.padding(20.dp)
+                            ) {
+                                Text(
+                                    "Add-ons",
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.Bold
                                 )
-                            },
-                            label = { Text(tab, fontSize = 9.sp) }
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-fun CatalogScreen(
-    title: String,
-    category: String,
-    onCategory: (String) -> Unit,
-    movies: List<CatalogItem>,
-    saved: List<CatalogItem>,
-    loading: Boolean,
-    error: String,
-    onRetry: () -> Unit,
-    onSave: (CatalogItem) -> Unit
-) {
-    Column {
-        SectionTitle(
-            when (title) {
-                "Home" -> "Discover your next story"
-                "Movies" -> "Movies"
-                "Series" -> "Series"
-                else -> "Discover"
-            }
-        )
-
-        if (title == "Discover" || title == "Home") {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                listOf("All", "movie", "series").forEach { option ->
-                    FilterChip(
-                        selected = category == option,
-                        onClick = { onCategory(option) },
-                        label = {
-                            Text(
-                                when (option) {
-                                    "movie" -> "Movies"
-                                    "series" -> "Series"
-                                    else -> "All"
+                                Spacer(Modifier.height(10.dp))
+                                Text("Install compatible catalogue add-ons using their URL.")
+                                Spacer(Modifier.height(16.dp))
+                                var addonUrl by remember {
+                                    mutableStateOf("")
                                 }
-                            )
+                                OutlinedTextField(
+                                    value = addonUrl,
+                                    onValueChange = { addonUrl = it },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    label = { Text("Add-on manifest URL") }
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Button(
+                                    onClick = {
+                                        error = "Add-on installation will be added in a future update."
+                                    }
+                                ) {
+                                    Text("Install add-on")
+                                }
+                                Text(error, color = accent)
+                            }
                         }
-                    )
-                }
-            }
-        }
 
-        val filtered = when {
-            category == "movie" && title != "Movies" ->
-                movies.filter { it.type == "movie" }
-            category == "series" && title != "Series" ->
-                movies.filter { it.type == "series" }
-            else -> movies
-        }
-
-        CatalogResults(
-            filtered,
-            saved,
-            loading,
-            error,
-            onSave,
-            onRetry
-        )
-    }
-}
-
-@Composable
-fun CatalogResults(
-    movies: List<CatalogItem>,
-    saved: List<CatalogItem>,
-    loading: Boolean,
-    error: String,
-    onSave: (CatalogItem) -> Unit,
-    onRetry: () -> Unit
-) {
-    when {
-        loading -> {
-            Box(
-                Modifier.fillMaxWidth().padding(30.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                CircularProgressIndicator(color = Cyan)
-            }
-        }
-
-        error.isNotBlank() -> {
-            Column(Modifier.padding(20.dp)) {
-                Text(error, color = Color.LightGray)
-                Button(onClick = onRetry) {
-                    Text("Retry")
-                }
-            }
-        }
-
-        else -> {
-            LazyColumn(contentPadding = PaddingValues(bottom = 20.dp)) {
-                items(movies, key = { it.id }) { item ->
-                    MediaCard(item, saved.contains(item)) {
-                        onSave(item)
+                        "Settings" -> {
+                            Column(
+                                modifier = Modifier.padding(20.dp)
+                            ) {
+                                Text(
+                                    "Settings",
+                                    fontSize = 24.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Spacer(Modifier.height(18.dp))
+                                Text("ReelNest version 1.5.0")
+                                Spacer(Modifier.height(10.dp))
+                                Text("Catalogue provider: Cinemeta")
+                                Spacer(Modifier.height(10.dp))
+                                Text("Theme: Dark")
+                                Spacer(Modifier.height(10.dp))
+                                Text("Plugins and repositories")
+                                Text("Account integrations: Coming soon")
+                            }
+                        }
                     }
                 }
             }
@@ -411,104 +532,174 @@ fun CatalogResults(
 }
 
 @Composable
-fun MediaCard(
+fun CatalogCard(
     item: CatalogItem,
-    isSaved: Boolean,
-    onSave: () -> Unit
+    onClick: () -> Unit
 ) {
-    Card(
-        Modifier.fillMaxWidth().padding(
-            horizontal = 14.dp,
-            vertical = 6.dp
-        ),
-        colors = CardDefaults.cardColors(containerColor = Panel),
-        shape = RoundedCornerShape(16.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 12.dp)
+            .background(
+                Color(0xFF1D1D25),
+                RoundedCornerShape(12.dp)
+            )
+            .clickable { onClick() }
+            .padding(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AsyncImage(
+            model = item.poster,
+            contentDescription = item.name,
+            modifier = Modifier
+                .width(86.dp)
+                .height(120.dp)
+        )
+
+        Spacer(Modifier.width(14.dp))
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                item.name,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold
+            )
+            if (item.year.isNotBlank()) {
+                Text(item.year, color = Color.LightGray)
+            }
+            Text(
+                if (item.type == "series") "Series" else "Movie",
+                color = Color(0xFFE50935),
+                fontSize = 12.sp
+            )
+            if (item.rating.isNotBlank()) {
+                Text("★ ${item.rating}", color = Color(0xFFFFC857))
+            }
+        }
+
+        Icon(
+            Icons.Default.ChevronRight,
+            contentDescription = "Open",
+            tint = Color.LightGray
+        )
+    }
+}
+
+@Composable
+fun DetailScreen(
+    item: CatalogItem,
+    accent: Color,
+    saved: Boolean,
+    onBack: () -> Unit,
+    onSave: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .padding(16.dp)
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Box(
-                Modifier.size(52.dp, 70.dp).background(
-                    Brush.linearGradient(listOf(Violet, Cyan)),
-                    RoundedCornerShape(8.dp)
-                ),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Default.Movie,
-                    null,
-                    tint = Color.White
-                )
+            IconButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, contentDescription = "Back")
             }
+            Text("Title details", fontWeight = FontWeight.Bold)
+        }
 
-            Column(
-                Modifier.weight(1f).padding(start = 12.dp)
-            ) {
+        LazyColumn {
+            item {
+                AsyncImage(
+                    model = item.poster,
+                    contentDescription = item.name,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(310.dp)
+                )
+
+                Spacer(Modifier.height(18.dp))
+
                 Text(
-                    item.title,
-                    color = Color.White,
+                    item.name,
+                    fontSize = 26.sp,
                     fontWeight = FontWeight.Bold
                 )
+
                 Text(
-                    "${item.type.uppercase()}  •  ${item.year}",
-                    color = Cyan,
-                    fontSize = 11.sp
+                    listOf(item.year, item.type.replaceFirstChar {
+                        it.uppercase()
+                    }).filter { it.isNotBlank() }.joinToString(" • "),
+                    color = Color.LightGray
                 )
+
+                if (item.rating.isNotBlank()) {
+                    Text(
+                        "★ ${item.rating}",
+                        color = Color(0xFFFFC857),
+                        fontSize = 17.sp
+                    )
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                Button(
+                    onClick = onSave,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accent
+                    )
+                ) {
+                    Icon(
+                        if (saved) Icons.Default.Check else Icons.Default.Add,
+                        contentDescription = null
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (saved) "Remove from My List" else "Add to My List")
+                }
+
+                Spacer(Modifier.height(18.dp))
+
                 Text(
-                    item.description,
+                    "Overview",
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(Modifier.height(8.dp))
+
+                Text(
+                    item.description.ifBlank {
+                        "No description is available for this title."
+                    },
                     color = Color.LightGray,
-                    fontSize = 12.sp,
-                    maxLines = 3
+                    lineHeight = 23.sp
                 )
-            }
 
-            IconButton(onClick = onSave) {
-                Icon(
-                    if (isSaved) Icons.Default.Bookmark
-                    else Icons.Default.BookmarkBorder,
-                    contentDescription = "Save",
-                    tint = Cyan
-                )
+                if (item.genres.isNotEmpty()) {
+                    Spacer(Modifier.height(18.dp))
+                    Text(
+                        "Genres",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 18.sp
+                    )
+                    Text(item.genres.joinToString(" • "))
+                }
             }
         }
     }
 }
 
 @Composable
-fun SettingsPage() {
-    Column(Modifier.padding(20.dp)) {
-        SectionTitle("Settings")
-        Text("ReelNest preferences", color = Color.LightGray)
-        Spacer(Modifier.height(16.dp))
-        SettingItem("Catalogue provider", "Cinemeta")
-        SettingItem("Add-ons", "Compatible add-on support")
-        SettingItem("Plugins and repositories", "Extensions")
-        SettingItem("Accounts", "Account integrations")
-        SettingItem("About ReelNest", "Version 1.4.0")
-    }
-}
-
-@Composable
-fun SettingItem(title: String, subtitle: String) {
-    Card(
-        Modifier.fillMaxWidth().padding(vertical = 5.dp),
-        colors = CardDefaults.cardColors(containerColor = Panel)
+fun EmptyMessage(message: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(28.dp),
+        contentAlignment = Alignment.Center
     ) {
-        Column(Modifier.padding(16.dp)) {
-            Text(title, color = Color.White, fontWeight = FontWeight.Bold)
-            Text(subtitle, color = Color.LightGray, fontSize = 12.sp)
-        }
+        Text(
+            message,
+            color = Color.LightGray,
+            fontSize = 16.sp
+        )
     }
-}
-
-@Composable
-fun SectionTitle(title: String) {
-    Text(
-        title,
-        Modifier.padding(horizontal = 18.dp, vertical = 12.dp),
-        color = Color.White,
-        fontSize = 22.sp,
-        fontWeight = FontWeight.Bold
-    )
 }
