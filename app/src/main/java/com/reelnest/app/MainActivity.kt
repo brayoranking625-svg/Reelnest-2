@@ -1,3 +1,4 @@
+
 package com.reelnest.app
 
 import android.os.Bundle
@@ -26,6 +27,22 @@ private val Panel = Color(0xFF171B2A)
 private val Violet = Color(0xFF8B5CF6)
 private val Cyan = Color(0xFF27D7D0)
 
+data class MediaTitle(
+    val name: String,
+    val type: String,
+    val year: String,
+    val description: String
+)
+
+private val sampleTitles = listOf(
+    MediaTitle("The Northman", "Movie", "2022", "An epic Viking revenge story."),
+    MediaTitle("Avatar", "Movie", "2009", "A journey to another world."),
+    MediaTitle("Loki", "Series", "2021", "A mysterious journey through time."),
+    MediaTitle("Wednesday", "Series", "2022", "A dark supernatural mystery."),
+    MediaTitle("Interstellar", "Movie", "2014", "A journey beyond the stars."),
+    MediaTitle("The Witcher", "Series", "2019", "Monsters, magic and destiny.")
+)
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -36,190 +53,247 @@ class MainActivity : ComponentActivity() {
 @Composable
 fun ReelNestApp() {
     var selected by remember { mutableStateOf("Home") }
-    var showIntro by remember { mutableStateOf(true) }
-    LaunchedEffect(Unit) {
-        kotlinx.coroutines.delay(1100)
-        showIntro = false
-    }
+    val saved = remember { mutableStateListOf<MediaTitle>() }
+
     MaterialTheme(colorScheme = darkColorScheme(
-        background = Ink, surface = Panel, primary = Violet, secondary = Cyan
+        background = Ink,
+        surface = Panel,
+        primary = Violet,
+        secondary = Cyan
     )) {
         Surface(Modifier.fillMaxSize(), color = Ink) {
-            if (showIntro) IntroScreen() else MainScreen(selected) { selected = it }
-        }
-    }
-}
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(20.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("REEL", color = Color.White, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                    Text("NEST", color = Cyan, fontSize = 24.sp, fontWeight = FontWeight.Black)
+                    Spacer(Modifier.weight(1f))
+                    Text("v1.3.0", color = Color.LightGray, fontSize = 11.sp)
+                }
 
-@Composable
-fun IntroScreen() {
-    Box(
-        Modifier.fillMaxSize().background(
-            Brush.verticalGradient(listOf(Color(0xFF17112E), Ink))
-        ),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            "R",
-            fontSize = 112.sp,
-            fontWeight = FontWeight.Black,
-            color = Color.White,
-            style = LocalTextStyle.current.copy(
-                shadow = androidx.compose.ui.graphics.Shadow(
-                    color = Violet, blurRadius = 38f
-                )
-            )
-        )
-    }
-}
+                Box(Modifier.weight(1f)) {
+                    when (selected) {
+                        "Home" -> HomePage(saved) { toggleSaved(it, saved) }
+                        "Discover" -> DiscoverPage(saved) { toggleSaved(it, saved) }
+                        "Search" -> SearchPage(saved) { toggleSaved(it, saved) }
+                        "My List" -> MyListPage(saved) { toggleSaved(it, saved) }
+                        "Settings" -> SettingsPage()
+                    }
+                }
 
-@Composable
-fun MainScreen(selected: String, onSelect: (String) -> Unit) {
-    val tabs = listOf("Home", "Discover", "Search", "Movies", "Series", "My List", "Add-ons", "Settings")
-    Scaffold(
-        containerColor = Ink,
-        bottomBar = {
-            NavigationBar(containerColor = Panel) {
-                listOf("Home", "Discover", "Search", "My List", "Settings").forEach { item ->
-                    NavigationBarItem(
-                        selected = selected == item,
-                        onClick = { onSelect(item) },
-                        icon = {
-                            Icon(
-                                when (item) {
-                                    "Home" -> Icons.Default.Home
-                                    "Discover" -> Icons.Default.Explore
-                                    "Search" -> Icons.Default.Search
-                                    "My List" -> Icons.Default.Bookmark
-                                    else -> Icons.Default.Settings
-                                }, contentDescription = item
-                            )
-                        },
-                        label = { Text(item, maxLines = 1) }
+                NavigationBar(containerColor = Panel) {
+                    val tabs = listOf(
+                        "Home", "Discover", "Search", "My List", "Settings"
                     )
+                    tabs.forEach { tab ->
+                        NavigationBarItem(
+                            selected = selected == tab,
+                            onClick = { selected = tab },
+                            icon = {
+                                Icon(
+                                    when (tab) {
+                                        "Home" -> Icons.Default.Home
+                                        "Discover" -> Icons.Default.Explore
+                                        "Search" -> Icons.Default.Search
+                                        "My List" -> Icons.Default.Bookmark
+                                        else -> Icons.Default.Settings
+                                    },
+                                    contentDescription = tab
+                                )
+                            },
+                            label = { Text(tab, fontSize = 10.sp) }
+                        )
+                    }
                 }
             }
         }
-    ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding)) {
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("REEL", color = Color.White, fontWeight = FontWeight.Black, fontSize = 23.sp)
-                Text("NEST", color = Cyan, fontWeight = FontWeight.Black, fontSize = 23.sp)
-                Spacer(Modifier.weight(1f))
-                Text("v1.2.0", color = Color.LightGray, fontSize = 11.sp)
-            }
-            when (selected) {
-                "Add-ons" -> AddonsScreen()
-                "Settings" -> SimplePage("Settings", "Account integrations and app preferences")
-                "Search" -> SimplePage("Search", "Search movies and series")
-                "My List" -> SimplePage("My List", "Your saved titles will appear here")
-                "Movies" -> CataloguePage("Movies")
-                "Series" -> CataloguePage("Series")
-                "Discover" -> CataloguePage("Discover")
-                else -> HomePage()
-            }
-        }
     }
 }
 
+fun toggleSaved(item: MediaTitle, saved: MutableList<MediaTitle>) {
+    if (saved.contains(item)) saved.remove(item) else saved.add(item)
+}
+
 @Composable
-fun HomePage() {
-    LazyColumn(contentPadding = PaddingValues(bottom = 24.dp)) {
+fun HomePage(saved: List<MediaTitle>, onSave: (MediaTitle) -> Unit) {
+    LazyColumn(contentPadding = PaddingValues(bottom = 20.dp)) {
         item {
             Column(
                 Modifier.fillMaxWidth().padding(18.dp)
                     .background(
-                        Brush.linearGradient(listOf(Color(0xFF34205F), Color(0xFF102A3B))),
+                        Brush.linearGradient(listOf(Violet, Color(0xFF102A3B))),
                         RoundedCornerShape(24.dp)
                     ).padding(22.dp)
             ) {
-                Text("YOUR NEXT STORY STARTS HERE", color = Cyan, fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                Text("YOUR NEXT STORY STARTS HERE", color = Cyan, fontSize = 11.sp)
                 Spacer(Modifier.height(12.dp))
-                Text("Discover something unforgettable.", color = Color.White, fontSize = 27.sp, fontWeight = FontWeight.Bold)
+                Text(
+                    "Discover something unforgettable.",
+                    color = Color.White,
+                    fontSize = 27.sp,
+                    fontWeight = FontWeight.Bold
+                )
                 Spacer(Modifier.height(10.dp))
-                Text("Movies, series and your personal watchlist — together.", color = Color.LightGray)
+                Text("Movies, series and your personal watchlist.", color = Color.White)
             }
         }
         item { SectionTitle("Explore ReelNest") }
-        items(listOf("Trending now", "Popular movies", "Popular series", "Continue watching")) { title ->
-            Card(
-                Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 6.dp),
-                colors = CardDefaults.cardColors(containerColor = Panel)
-            ) {
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Icon(Icons.Default.PlayCircle, null, tint = Cyan)
-                    Spacer(Modifier.width(12.dp))
-                    Text(title, color = Color.White, fontWeight = FontWeight.SemiBold)
+        items(sampleTitles) { movie ->
+            MediaCard(movie, saved.contains(movie)) { onSave(movie) }
+        }
+    }
+}
+
+@Composable
+fun DiscoverPage(saved: List<MediaTitle>, onSave: (MediaTitle) -> Unit) {
+    var category by remember { mutableStateOf("All") }
+    val filtered = sampleTitles.filter {
+        category == "All" || it.type == category
+    }
+
+    Column {
+        SectionTitle("Discover")
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            listOf("All", "Movie", "Series").forEach { option ->
+                FilterChip(
+                    selected = category == option,
+                    onClick = { category = option },
+                    label = { Text(option) }
+                )
+            }
+        }
+        LazyColumn(contentPadding = PaddingValues(bottom = 20.dp)) {
+            items(filtered) { movie ->
+                MediaCard(movie, saved.contains(movie)) { onSave(movie) }
+            }
+        }
+    }
+}
+
+@Composable
+fun SearchPage(saved: List<MediaTitle>, onSave: (MediaTitle) -> Unit) {
+    var query by remember { mutableStateOf("") }
+    val results = sampleTitles.filter {
+        it.name.contains(query, ignoreCase = true)
+    }
+
+    Column {
+        SectionTitle("Search movies and series")
+        OutlinedTextField(
+            value = query,
+            onValueChange = { query = it },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+            placeholder = { Text("Search titles...") },
+            leadingIcon = { Icon(Icons.Default.Search, null) },
+            singleLine = true
+        )
+        LazyColumn(contentPadding = PaddingValues(bottom = 20.dp)) {
+            items(results) { movie ->
+                MediaCard(movie, saved.contains(movie)) { onSave(movie) }
+            }
+        }
+    }
+}
+
+@Composable
+fun MyListPage(saved: List<MediaTitle>, onSave: (MediaTitle) -> Unit) {
+    Column {
+        SectionTitle("My List")
+        if (saved.isEmpty()) {
+            Text(
+                "Your watchlist is empty. Save a movie or series to see it here.",
+                color = Color.LightGray,
+                modifier = Modifier.padding(20.dp)
+            )
+        } else {
+            LazyColumn {
+                items(saved.toList()) { movie ->
+                    MediaCard(movie, true) { onSave(movie) }
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun MediaCard(
+    movie: MediaTitle,
+    isSaved: Boolean,
+    onSave: () -> Unit
+) {
+    Card(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 6.dp),
+        colors = CardDefaults.cardColors(containerColor = Panel),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                Modifier.size(58.dp, 76.dp)
+                    .background(
+                        Brush.linearGradient(listOf(Violet, Cyan)),
+                        RoundedCornerShape(10.dp)
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.Movie, null, tint = Color.White, modifier = Modifier.size(30.dp))
+            }
+            Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                Text(movie.name, color = Color.White, fontWeight = FontWeight.Bold)
+                Text("${movie.type} • ${movie.year}", color = Cyan, fontSize = 12.sp)
+                Text(movie.description, color = Color.LightGray, fontSize = 12.sp)
+            }
+            IconButton(onClick = onSave) {
+                Icon(
+                    if (isSaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                    contentDescription = "Save",
+                    tint = Cyan
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun SettingsPage() {
+    Column(Modifier.padding(20.dp)) {
+        SectionTitle("Settings")
+        Text("ReelNest preferences", color = Color.LightGray)
+        Spacer(Modifier.height(16.dp))
+        SettingItem("Add-ons", "Manage movie catalogue add-ons")
+        SettingItem("Plugins and repositories", "Manage extensions")
+        SettingItem("Accounts", "Connect your accounts")
+        SettingItem("About ReelNest", "Version 1.3.0")
+    }
+}
+
+@Composable
+fun SettingItem(title: String, subtitle: String) {
+    Card(
+        Modifier.fillMaxWidth().padding(vertical = 5.dp),
+        colors = CardDefaults.cardColors(containerColor = Panel)
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text(title, color = Color.White, fontWeight = FontWeight.Bold)
+            Text(subtitle, color = Color.LightGray, fontSize = 12.sp)
         }
     }
 }
 
 @Composable
 fun SectionTitle(title: String) {
-    Text(title, Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
-        color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
-}
-
-@Composable
-fun CataloguePage(title: String) {
-    Column(Modifier.fillMaxSize().padding(20.dp)) {
-        Text(title, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Text("Catalogue connection is ready for a metadata provider.", color = Color.LightGray)
-    }
-}
-
-@Composable
-fun SimplePage(title: String, subtitle: String) {
-    Column(Modifier.fillMaxSize().padding(20.dp)) {
-        Text(title, color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Text(subtitle, color = Color.LightGray)
-    }
-}
-
-@Composable
-fun AddonsScreen() {
-    var url by remember { mutableStateOf("") }
-    var message by remember { mutableStateOf("Add compatible HTTPS add-on manifests by URL.") }
-    Column(Modifier.fillMaxSize().padding(20.dp)) {
-        Text("Add-ons", color = Color.White, fontSize = 26.sp, fontWeight = FontWeight.Bold)
-        Spacer(Modifier.height(8.dp))
-        Text("Install a compatible add-on using its manifest URL.", color = Color.LightGray)
-        Spacer(Modifier.height(18.dp))
-        OutlinedTextField(
-            value = url, onValueChange = { url = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Add-on manifest URL") },
-            singleLine = true
-        )
-        Spacer(Modifier.height(12.dp))
-        Button(onClick = {
-            message = validateAddonUrl(url)
-        }, modifier = Modifier.fillMaxWidth()) {
-            Text("Validate URL")
-        }
-        Spacer(Modifier.height(12.dp))
-        Text(message, color = Cyan)
-        Spacer(Modifier.height(20.dp))
-        Text("Installed add-ons will be listed here after manifest fetching and compatibility checks are implemented.",
-            color = Color.LightGray)
-    }
-}
-
-fun validateAddonUrl(raw: String): String {
-    val value = raw.trim()
-    if (value.isBlank()) return "Enter an add-on URL first."
-    val uri = runCatching { java.net.URI(value) }.getOrNull()
-        ?: return "That URL is not valid."
-    if (!uri.scheme.equals("https", ignoreCase = true)) {
-        return "For security, add-ons must use HTTPS."
-    }
-    if (uri.host.isNullOrBlank()) return "The URL must include a valid host."
-    if (uri.userInfo != null) return "URLs containing embedded credentials are not allowed."
-    return "URL format looks safe. Manifest download and compatibility checks are not connected yet."
+    Text(
+        title,
+        Modifier.padding(horizontal = 20.dp, vertical = 12.dp),
+        color = Color.White,
+        fontSize = 22.sp,
+        fontWeight = FontWeight.Bold
+    )
 }
