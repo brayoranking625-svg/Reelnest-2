@@ -12,8 +12,10 @@ android {
         applicationId = "com.reelnest.app"
         minSdk = 23
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.2.0"
+        versionCode = 13
+        versionName = "1.5.0"
+        
+
     }
 
     buildFeatures { compose = true }
@@ -23,6 +25,7 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
+
 
 dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
@@ -35,5 +38,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.media3:media3-exoplayer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
+    implementation("io.coil-kt:coil-compose:2.7.0")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }
+
