@@ -5,7 +5,6 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -38,7 +37,7 @@ private val sampleTitles = listOf(
     MediaTitle("The Northman", "Movie", "2022", "An epic Viking revenge story."),
     MediaTitle("Avatar", "Movie", "2009", "A journey to another world."),
     MediaTitle("Loki", "Series", "2021", "A mysterious journey through time."),
-    MediaTitle("Wednesday", "Series", "2022", "A dark supernatural mystery."),
+    MediaTitle("Wednesday", "Series", "2022", "A supernatural mystery."),
     MediaTitle("Interstellar", "Movie", "2014", "A journey beyond the stars."),
     MediaTitle("The Witcher", "Series", "2019", "Monsters, magic and destiny.")
 )
@@ -55,13 +54,18 @@ fun ReelNestApp() {
     var selected by remember { mutableStateOf("Home") }
     val saved = remember { mutableStateListOf<MediaTitle>() }
 
-    MaterialTheme(colorScheme = darkColorScheme(
-        background = Ink,
-        surface = Panel,
-        primary = Violet,
-        secondary = Cyan
-    )) {
-        Surface(Modifier.fillMaxSize(), color = Ink) {
+    MaterialTheme(
+        colorScheme = darkColorScheme(
+            background = Ink,
+            surface = Panel,
+            primary = Violet,
+            secondary = Cyan
+        )
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = Ink
+        ) {
             Column(Modifier.fillMaxSize()) {
                 Row(
                     Modifier.fillMaxWidth().padding(20.dp),
@@ -84,10 +88,7 @@ fun ReelNestApp() {
                 }
 
                 NavigationBar(containerColor = Panel) {
-                    val tabs = listOf(
-                        "Home", "Discover", "Search", "My List", "Settings"
-                    )
-                    tabs.forEach { tab ->
+                    listOf("Home", "Discover", "Search", "My List", "Settings").forEach { tab ->
                         NavigationBarItem(
                             selected = selected == tab,
                             onClick = { selected = tab },
@@ -113,7 +114,11 @@ fun ReelNestApp() {
 }
 
 fun toggleSaved(item: MediaTitle, saved: MutableList<MediaTitle>) {
-    if (saved.contains(item)) saved.remove(item) else saved.add(item)
+    if (saved.contains(item)) {
+        saved.remove(item)
+    } else {
+        saved.add(item)
+    }
 }
 
 @Composable
@@ -243,7 +248,12 @@ fun MediaCard(
                     ),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.Default.Movie, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                Icon(
+                    Icons.Default.Movie,
+                    null,
+                    tint = Color.White,
+                    modifier = Modifier.size(30.dp)
+                )
             }
             Column(Modifier.weight(1f).padding(start = 12.dp)) {
                 Text(movie.name, color = Color.White, fontWeight = FontWeight.Bold)
