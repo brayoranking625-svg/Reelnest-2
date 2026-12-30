@@ -1681,7 +1681,7 @@ private fun DetailPage(
         Icon(Icons.Default.SmartDisplay, null)
         Text(" Watch Trailer")
     }
-
+            }
             if (loading) {
                 LinearProgressIndicator(
                     modifier = Modifier.fillMaxWidth(),
