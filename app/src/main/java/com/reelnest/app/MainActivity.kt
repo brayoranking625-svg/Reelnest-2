@@ -1533,6 +1533,7 @@ private fun DetailPage(
     onToggleSaved: () -> Unit,
     onPlay: (Int, Int) -> Unit
 ) {
+   val context = LocalContext.current 
     val scope = rememberCoroutineScope()
 
     var details by remember(item.id) {
@@ -1666,21 +1667,20 @@ private fun DetailPage(
             }
 
             if (details.trailer.isNotBlank()) {
-                OutlinedButton(
-                    onClick = {
-                        val intent = Intent(
-                            Intent.ACTION_VIEW,
-                            Uri.parse(details.trailer)
-                        )
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        LocalContext.current.startActivity(intent)
-                    },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.SmartDisplay, null)
-                    Text(" Watch Trailer")
-                }
-            }
+    OutlinedButton(
+        onClick = {
+            val intent = Intent(
+                Intent.ACTION_VIEW,
+                Uri.parse(details.trailer)
+            )
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            context.startActivity(intent)
+        },
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Icon(Icons.Default.SmartDisplay, null)
+        Text(" Watch Trailer")
+    }
 
             if (loading) {
                 LinearProgressIndicator(
