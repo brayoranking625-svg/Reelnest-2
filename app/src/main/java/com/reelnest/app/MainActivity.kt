@@ -961,8 +961,13 @@ fun AddonsScreen(
         Spacer(Modifier.height(12.dp))
         OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(),
             label = { Text("Manifest URL") }, singleLine = true)
-        Button(onClick = { onInstall(url) }, enabled = url.isNotBlank() && !loading,
-            Modifier.fillMaxWidth()) { Text("Install add-on") }
+        Button(
+    onClick = { onInstall(url) },
+    modifier = Modifier.fillMaxWidth(),
+    enabled = url.isNotBlank() && !loading
+) {
+    Text("Install add-on")
+        }
         if (loading) CircularProgressIndicator()
         Text(message, color = RED)
         Text("Installed Add-ons (${addons.size})", fontWeight = FontWeight.Bold)
@@ -1120,10 +1125,14 @@ fun PluginsScreen(
         Text("Manage plugin repositories separately from add-ons.", color = Color.LightGray)
         OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(),
             label = { Text("Repository JSON URL") }, singleLine = true)
-        Button(onClick = { onAddRepository(url.trim()) },
-            enabled = url.isNotBlank() && !loading, Modifier.fillMaxWidth()) {
-            Text("Add repository")
+        Button(
+    onClick = { onAddRepository(url.trim()) },
+    modifier = Modifier.fillMaxWidth(),
+    enabled = url.isNotBlank() && !loading
+) {
+    Text("Add repository")
         }
+        
         if (loading) CircularProgressIndicator()
         Text(message, color = RED)
         LazyColumn(Modifier.weight(1f)) {
