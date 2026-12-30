@@ -1,3 +1,4 @@
+
 package com.reelnest.app
 
 import android.os.Bundle
@@ -6,9 +7,11 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -17,6 +20,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -37,7 +41,10 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
 
+private const val TMDB = "https://api.themoviedb.org/3"
+private const val IMAGE = "https://image.tmdb.org/t/p/w500"
 private const val CINEMETA = "https://v3-cinemeta.strem.io"
+private const val REGION = "KE"
 
 private val RED = Color(0xFFE50935)
 private val DARK = Color(0xFF101014)
@@ -59,7 +66,9 @@ data class CatalogItem(
     val description: String = "",
     val rating: String = "",
     val genres: List<String> = emptyList(),
-    val episodes: List<Episode> = emptyList()
+    val episodes: List<Episode> = emptyList(),
+    val tmdbId: String = "",
+    val imdbId: String = ""
 )
 
 data class AddonInfo(
@@ -85,89 +94,152 @@ data class PluginInfo(
     val repository: String
 )
 
-data class RepositoryInfo(
-    val name: String,
-    val url: String
-)
+data class RepositoryInfo(val name: String, val url: String)
+
+private fun encode(value: String) = URLEncoder.encode(value, "UTF-8")
 
 private suspend fun getJson(url: String): JSONObject =
     withContext(Dispatchers.IO) {
         val connection = URL(url).openConnection() as HttpURLConnection
         connection.connectTimeout = 15000
         connection.readTimeout = 20000
-        connection.requestMethod = "GET"
         connection.setRequestProperty("User-Agent", "ReelNest Android")
-
         try {
-            val code = connection.responseCode
-            if (code !in 200..299) {
-                throw Exception("Server returned HTTP $code")
+            if (connection.responseCode !in 200..299) {
+                throw Exception("Server returned HTTP ${connection.responseCode}")
             }
-
-            val response = connection.inputStream.bufferedReader().use {
-                it.readText()
-            }
-
-            JSONObject(response)
+            JSONObject(connection.inputStream.bufferedReader().use { it.readText() })
         } finally {
             connection.disconnect()
         }
     }
 
-private fun parseCatalogItem(
-    obj: JSONObject,
-    type: String
-): CatalogItem {
-    val genresArray = obj.optJSONArray("genres") ?: JSONArray()
+private fun tmdbUrl(path: String, extra: String = ""): String {
+    val key = BuildConfig.TMDB_API_KEY
+    return "$TMDB$path?api_key=$key&language=en-US$extra"
+}
 
-    val genres = (0 until genresArray.length()).map {
-        genresArray.optString(it)
+private fun tmdbItem(obj: JSONObject, type: String): CatalogItem {
+    val id = obj.optInt("id").toString()
+    val title = obj.optString(
+        if (type == "movie") "title" else "name",
+        "Unknown title"
+    )
+    val date = obj.optString(
+        if (type == "movie") "release_date" else "first_air_date"
+    )
+    val genres = mutableListOf<String>()
+    val genreArray = obj.optJSONArray("genres") ?: JSONArray()
+    for (i in 0 until genreArray.length()) {
+        val g = genreArray.optJSONObject(i)
+        if (g != null) genres.add(g.optString("name"))
     }
-
     return CatalogItem(
-        id = obj.optString("id"),
-        type = obj.optString("type", type),
-        name = obj.optString("name", "Unknown title"),
-        year = obj.optString("year"),
-        poster = obj.optString("poster"),
-        description = obj.optString("description"),
-        rating = obj.optString("imdbRating"),
-        genres = genres
+        id = id,
+        type = type,
+        name = title,
+        year = date.take(4),
+        poster = obj.optString("poster_path").let {
+            if (it.isBlank() || it == "null") "" else IMAGE + it
+        },
+        description = obj.optString("overview"),
+        rating = obj.optDouble("vote_average", 0.0)
+            .takeIf { it > 0 }?.let { String.format("%.1f", it) } ?: "",
+        genres = genres,
+        tmdbId = id,
+        imdbId = obj.optString("imdb_id")
     )
 }
 
-private suspend fun fetchCatalog(type: String): List<CatalogItem> {
+private suspend fun tmdbList(path: String, type: String): List<CatalogItem> {
     return try {
-        val json = getJson("$CINEMETA/catalog/$type/top.json")
-        val metas = json.optJSONArray("metas") ?: JSONArray()
-
-        (0 until metas.length()).mapNotNull { index ->
-            val obj = metas.optJSONObject(index)
-                ?: return@mapNotNull null
-
-            parseCatalogItem(obj, type).takeIf { it.id.isNotBlank() }
+        val json = getJson(tmdbUrl(path))
+        val array = json.optJSONArray("results") ?: JSONArray()
+        (0 until array.length()).mapNotNull {
+            array.optJSONObject(it)?.let { obj ->
+                tmdbItem(obj, type).takeIf { item -> item.tmdbId.isNotBlank() && item.poster.isNotBlank() }
+            }
         }
     } catch (_: Exception) {
         emptyList()
     }
 }
 
-private suspend fun searchCatalog(
-    type: String,
-    query: String
-): List<CatalogItem> {
+private suspend fun fetchTrending(): List<CatalogItem> {
     return try {
-        val encoded = URLEncoder.encode(query, "UTF-8")
-        val json = getJson(
-            "$CINEMETA/catalog/$type/top/search=$encoded.json"
-        )
-        val metas = json.optJSONArray("metas") ?: JSONArray()
+        val json = getJson(tmdbUrl("/trending/all/week"))
+        val array = json.optJSONArray("results") ?: JSONArray()
+        (0 until array.length()).mapNotNull { i ->
+            val obj = array.optJSONObject(i) ?: return@mapNotNull null
+            val type = obj.optString("media_type")
+            if (type != "movie" && type != "tv") return@mapNotNull null
+            tmdbItem(obj, if (type == "tv") "series" else "movie")
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
 
-        (0 until metas.length()).mapNotNull { index ->
-            val obj = metas.optJSONObject(index)
-                ?: return@mapNotNull null
+private suspend fun fetchProviderRows(): Map<String, List<CatalogItem>> {
+    val rows = linkedMapOf<String, List<CatalogItem>>()
+    val wanted = listOf(
+        "Netflix" to listOf("netflix"),
+        "Max" to listOf("max", "hbo max", "hbo"),
+        "The CW" to listOf("the cw", "cw"),
+        "Disney+" to listOf("disney plus", "disney+"),
+        "Prime Video" to listOf("amazon prime video", "prime video"),
+        "Apple TV+" to listOf("apple tv plus", "apple tv+"),
+        "Paramount+" to listOf("paramount plus", "paramount+"),
+        "Hulu" to listOf("hulu"),
+        "Peacock" to listOf("peacock")
+    )
 
-            parseCatalogItem(obj, type).takeIf { it.id.isNotBlank() }
+    try {
+        val providerJson = getJson(tmdbUrl("/watch/providers/movie", "&watch_region=$REGION"))
+        val providers = providerJson.optJSONObject("results")
+            ?.optJSONArray("results") ?: JSONArray()
+
+        for ((displayName, aliases) in wanted) {
+            val match = (0 until providers.length()).mapNotNull {
+                providers.optJSONObject(it)
+            }.firstOrNull { provider ->
+                val name = provider.optString("provider_name").lowercase()
+                aliases.any { name.contains(it) || it.contains(name) }
+            } ?: continue
+
+            val providerId = match.optInt("provider_id")
+            if (providerId <= 0) continue
+
+            val result = getJson(
+                tmdbUrl(
+                    "/discover/movie",
+                    "&watch_region=$REGION&with_watch_providers=$providerId" +
+                        "&with_watch_monetization_types=flatrate&sort_by=popularity.desc"
+                )
+            )
+            val array = result.optJSONArray("results") ?: JSONArray()
+            rows[displayName] = (0 until array.length()).mapNotNull {
+                array.optJSONObject(it)?.let { obj -> tmdbItem(obj, "movie") }
+            }
+        }
+    } catch (_: Exception) {
+        // Provider rows remain empty if TMDB has no provider data for this region.
+    }
+    return rows
+}
+
+private suspend fun searchTmdb(query: String): List<CatalogItem> {
+    if (query.isBlank()) return emptyList()
+    return try {
+        val json = getJson(tmdbUrl("/search/multi", "&query=${encode(query)}"))
+        val array = json.optJSONArray("results") ?: JSONArray()
+        (0 until array.length()).mapNotNull { i ->
+            val obj = array.optJSONObject(i) ?: return@mapNotNull null
+            when (obj.optString("media_type")) {
+                "movie" -> tmdbItem(obj, "movie")
+                "tv" -> tmdbItem(obj, "series")
+                else -> null
+            }
         }
     } catch (_: Exception) {
         emptyList()
@@ -176,349 +248,245 @@ private suspend fun searchCatalog(
 
 private suspend fun fetchDetails(item: CatalogItem): CatalogItem? {
     return try {
-        val json = getJson(
-            "$CINEMETA/meta/${item.type}/${item.id}.json"
-        )
-
-        val meta = json.optJSONObject("meta") ?: return null
-        val parsed = parseCatalogItem(meta, item.type)
-
-        val videos = meta.optJSONArray("videos") ?: JSONArray()
-
-        val episodes = (0 until videos.length()).mapNotNull { index ->
-            val video = videos.optJSONObject(index)
-                ?: return@mapNotNull null
-
-            val id = video.optString("id")
-            if (id.isBlank()) return@mapNotNull null
-
-            Episode(
-                id = id,
-                title = video.optString("title", "Episode ${index + 1}"),
-                season = video.optInt("season", 1),
-                number = video.optInt("episode", index + 1)
-            )
+        if (item.tmdbId.isBlank()) return item
+        val type = if (item.type == "series") "tv" else "movie"
+        val json = getJson(tmdbUrl("/$type/${item.tmdbId}"))
+        val details = tmdbItem(json, item.type)
+        val imdb = if (type == "movie") json.optString("imdb_id") else {
+            val external = getJson(tmdbUrl("/tv/${item.tmdbId}/external_ids"))
+            external.optString("imdb_id")
         }
+        val episodes = if (type == "tv") {
+            val seasons = json.optJSONArray("seasons") ?: JSONArray()
+            val list = mutableListOf<Episode>()
+            for (i in 0 until seasons.length()) {
+                val season = seasons.optJSONObject(i) ?: continue
+                val seasonNo = season.optInt("season_number")
+                if (seasonNo <= 0) continue
+                try {
+                    val seasonJson = getJson(tmdbUrl("/tv/${item.tmdbId}/season/$seasonNo"))
+                    val eps = seasonJson.optJSONArray("episodes") ?: JSONArray()
+                    for (j in 0 until eps.length()) {
+                        val ep = eps.optJSONObject(j) ?: continue
+                        list.add(
+                            Episode(
+                                id = "tmdb:${item.tmdbId}:${ep.optInt("season_number")}:${ep.optInt("episode_number")}",
+                                title = ep.optString("name", "Episode ${j + 1}"),
+                                season = ep.optInt("season_number"),
+                                number = ep.optInt("episode_number")
+                            )
+                        )
+                    }
+                } catch (_: Exception) { }
+            }
+            list
+        } else emptyList()
 
-        parsed.copy(episodes = episodes)
+        details.copy(
+            imdbId = imdb,
+            episodes = episodes
+        )
     } catch (_: Exception) {
-        null
+        item
     }
 }
 
-/* ---------------- ADD-ON STORAGE ---------------- */
+/* ADD-ONS */
 
 private fun loadAddons(context: Context): List<AddonInfo> {
     return try {
-        val data = context.getSharedPreferences(
-            "reelnest", Context.MODE_PRIVATE
-        ).getString("addons", "[]") ?: "[]"
-
-        val array = JSONArray(data)
-
-        (0 until array.length()).mapNotNull { index ->
-            val obj = array.optJSONObject(index)
-                ?: return@mapNotNull null
-
-            AddonInfo(
-                id = obj.optString("id"),
-                name = obj.optString("name"),
-                version = obj.optString("version"),
-                description = obj.optString("description"),
-                url = obj.optString("url")
-            )
+        val array = JSONArray(
+            context.getSharedPreferences("reelnest", Context.MODE_PRIVATE)
+                .getString("addons", "[]") ?: "[]"
+        )
+        (0 until array.length()).mapNotNull {
+            val o = array.optJSONObject(it) ?: return@mapNotNull null
+            AddonInfo(o.optString("id"), o.optString("name"),
+                o.optString("version"), o.optString("description"), o.optString("url"))
         }
-    } catch (_: Exception) {
-        emptyList()
-    }
+    } catch (_: Exception) { emptyList() }
 }
 
 private fun saveAddons(context: Context, list: List<AddonInfo>) {
     val array = JSONArray()
-
-    list.forEach { addon ->
+    list.forEach {
         array.put(JSONObject().apply {
-            put("id", addon.id)
-            put("name", addon.name)
-            put("version", addon.version)
-            put("description", addon.description)
-            put("url", addon.url)
+            put("id", it.id); put("name", it.name); put("version", it.version)
+            put("description", it.description); put("url", it.url)
         })
     }
-
     context.getSharedPreferences("reelnest", Context.MODE_PRIVATE)
-        .edit()
-        .putString("addons", array.toString())
-        .apply()
+        .edit().putString("addons", array.toString()).apply()
 }
 
-private suspend fun installAddon(url: String): AddonInfo =
-    withContext(Dispatchers.IO) {
-        val cleanUrl = url.trim()
-
-        require(
-            cleanUrl.startsWith("https://") ||
-                cleanUrl.startsWith("http://")
-        ) {
-            "Enter a valid HTTP or HTTPS manifest URL."
-        }
-
-        val manifest = getJson(cleanUrl)
-
-        val id = manifest.optString("id")
-        val name = manifest.optString("name")
-
-        require(id.isNotBlank() && name.isNotBlank()) {
-            "This is not a valid add-on manifest."
-        }
-
-        require(
-            manifest.has("resources") || manifest.has("catalogs")
-        ) {
-            "The manifest has no resources or catalogues."
-        }
-
-        AddonInfo(
-            id = id,
-            name = name,
-            version = manifest.optString("version", "Unknown"),
-            description = manifest.optString("description"),
-            url = cleanUrl
-        )
+private suspend fun installAddon(url: String): AddonInfo {
+    require(url.startsWith("https://") || url.startsWith("http://")) {
+        "Enter a valid HTTP or HTTPS manifest URL."
     }
-
-/* ---------------- STREAM DISCOVERY ---------------- */
-
-private fun addonBaseUrl(manifestUrl: String): String {
-    return manifestUrl.trim()
-        .substringBefore("?")
-        .removeSuffix("/")
-        .removeSuffix("manifest.json")
-        .removeSuffix("/")
+    val json = getJson(url.trim())
+    require(json.optString("id").isNotBlank() && json.optString("name").isNotBlank()) {
+        "This is not a valid add-on manifest."
+    }
+    require(json.has("resources") || json.has("catalogs")) {
+        "The manifest has no resources or catalogues."
+    }
+    return AddonInfo(
+        json.optString("id"), json.optString("name"),
+        json.optString("version", "Unknown"),
+        json.optString("description"), url.trim()
+    )
 }
+
+private suspend fun resolveImdbId(item: CatalogItem): String {
+    if (item.imdbId.startsWith("tt")) return item.imdbId
+    if (item.id.startsWith("tt")) return item.id
+    if (item.tmdbId.isBlank()) return item.id
+
+    return try {
+        val type = if (item.type == "series") "tv" else "movie"
+        val json = getJson(tmdbUrl("/$type/${item.tmdbId}/external_ids"))
+        json.optString("imdb_id").takeIf { it.startsWith("tt") } ?: ""
+    } catch (_: Exception) { "" }
+}
+
+private fun addonBaseUrl(url: String) =
+    url.trim().substringBefore("?").removeSuffix("/")
+        .removeSuffix("manifest.json").removeSuffix("/")
 
 private suspend fun fetchAddonStreams(
     addons: List<AddonInfo>,
     item: CatalogItem
-): Pair<List<StreamSource>, List<String>> =
-    withContext(Dispatchers.IO) {
-        val allStreams = mutableListOf<StreamSource>()
-        val errors = mutableListOf<String>()
+): Pair<List<StreamSource>, List<String>> {
+    val streams = mutableListOf<StreamSource>()
+    val errors = mutableListOf<String>()
+    val imdb = resolveImdbId(item)
 
-        addons.forEach { addon ->
-            try {
-                val base = addonBaseUrl(addon.url)
-
-                val streamUrl =
-                    "$base/stream/${item.type}/${item.id}.json"
-
-                val json = getJson(streamUrl)
-                val streams = json.optJSONArray("streams")
-                    ?: JSONArray()
-
-                for (index in 0 until streams.length()) {
-                    val stream = streams.optJSONObject(index)
-                        ?: continue
-
-                    val playableUrl = stream.optString("url")
-
-                    // Direct URLs can be sent to the built-in player.
-                    // Torrent hashes and external links need other handling.
-                    if (
-                        playableUrl.startsWith("https://") ||
-                        playableUrl.startsWith("http://")
-                    ) {
-                        allStreams.add(
-                            StreamSource(
-                                name = addon.name,
-                                title = stream.optString(
-                                    "title",
-                                    stream.optString("name", "Available source")
-                                ),
-                                url = playableUrl
-                            )
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                errors.add("${addon.name}: ${e.message ?: "Could not load streams"}")
-            }
-        }
-
-        Pair(allStreams.distinctBy { it.url }, errors)
+    if (imdb.isBlank()) {
+        return Pair(emptyList(), listOf("Could not find an IMDb ID for this title."))
     }
 
-/* ---------------- SAVED MOVIES ---------------- */
+    val type = if (item.type == "series") "series" else "movie"
+
+    for (addon in addons) {
+        try {
+            val url = "${addonBaseUrl(addon.url)}/stream/$type/$imdb.json"
+            val json = getJson(url)
+            val array = json.optJSONArray("streams") ?: JSONArray()
+            for (i in 0 until array.length()) {
+                val stream = array.optJSONObject(i) ?: continue
+                val playable = stream.optString("url")
+                if (playable.startsWith("http://") || playable.startsWith("https://")) {
+                    streams.add(
+                        StreamSource(
+                            addon.name,
+                            stream.optString("title", stream.optString("name", "Available source")),
+                            playable
+                        )
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            errors.add("${addon.name}: ${e.message ?: "Could not load"}")
+        }
+    }
+    return Pair(streams.distinctBy { it.url }, errors)
+}
+
+/* SAVED LIST */
 
 private fun loadSaved(context: Context): List<CatalogItem> {
     return try {
-        val data = context.getSharedPreferences(
-            "reelnest", Context.MODE_PRIVATE
-        ).getString("saved", "[]") ?: "[]"
-
-        val array = JSONArray(data)
-
-        (0 until array.length()).mapNotNull { index ->
-            val obj = array.optJSONObject(index)
-                ?: return@mapNotNull null
-
-            parseCatalogItem(
-                obj,
-                obj.optString("type", "movie")
+        val array = JSONArray(
+            context.getSharedPreferences("reelnest", Context.MODE_PRIVATE)
+                .getString("saved", "[]") ?: "[]"
+        )
+        (0 until array.length()).mapNotNull {
+            val o = array.optJSONObject(it) ?: return@mapNotNull null
+            CatalogItem(
+                id = o.optString("id"),
+                type = o.optString("type", "movie"),
+                name = o.optString("name"),
+                year = o.optString("year"),
+                poster = o.optString("poster"),
+                description = o.optString("description"),
+                rating = o.optString("rating"),
+                tmdbId = o.optString("tmdbId"),
+                imdbId = o.optString("imdbId")
             )
         }
-    } catch (_: Exception) {
-        emptyList()
-    }
+    } catch (_: Exception) { emptyList() }
 }
 
 private fun saveSaved(context: Context, list: List<CatalogItem>) {
     val array = JSONArray()
-
     list.forEach { item ->
-        val obj = JSONObject().apply {
-            put("id", item.id)
-            put("type", item.type)
-            put("name", item.name)
-            put("year", item.year)
-            put("poster", item.poster)
-            put("description", item.description)
-            put("imdbRating", item.rating)
-
-            val genres = JSONArray()
-            item.genres.forEach { genres.put(it) }
-            put("genres", genres)
-        }
-
-        array.put(obj)
-    }
-
-    context.getSharedPreferences("reelnest", Context.MODE_PRIVATE)
-        .edit()
-        .putString("saved", array.toString())
-        .apply()
-}
-
-/* ---------------- PLUGINS AND REPOSITORIES ---------------- */
-
-private fun loadRepositories(context: Context): List<RepositoryInfo> {
-    return try {
-        val array = JSONArray(
-            context.getSharedPreferences("reelnest", Context.MODE_PRIVATE)
-                .getString("repositories", "[]") ?: "[]"
-        )
-
-        (0 until array.length()).mapNotNull { index ->
-            val obj = array.optJSONObject(index)
-                ?: return@mapNotNull null
-
-            RepositoryInfo(
-                obj.optString("name"),
-                obj.optString("url")
-            )
-        }
-    } catch (_: Exception) {
-        emptyList()
-    }
-}
-
-private fun saveRepositories(
-    context: Context,
-    list: List<RepositoryInfo>
-) {
-    val array = JSONArray()
-
-    list.forEach {
         array.put(JSONObject().apply {
-            put("name", it.name)
-            put("url", it.url)
+            put("id", item.id); put("type", item.type); put("name", item.name)
+            put("year", item.year); put("poster", item.poster)
+            put("description", item.description); put("rating", item.rating)
+            put("tmdbId", item.tmdbId); put("imdbId", item.imdbId)
         })
     }
-
     context.getSharedPreferences("reelnest", Context.MODE_PRIVATE)
-        .edit()
-        .putString("repositories", array.toString())
-        .apply()
+        .edit().putString("saved", array.toString()).apply()
 }
 
-private fun loadPlugins(context: Context): List<PluginInfo> {
-    return try {
-        val array = JSONArray(
-            context.getSharedPreferences("reelnest", Context.MODE_PRIVATE)
-                .getString("plugins", "[]") ?: "[]"
-        )
+/* REPOSITORIES AND PLUGINS */
 
-        (0 until array.length()).mapNotNull { index ->
-            val obj = array.optJSONObject(index)
-                ?: return@mapNotNull null
-
-            PluginInfo(
-                obj.optString("id"),
-                obj.optString("name"),
-                obj.optString("version"),
-                obj.optString("description"),
-                obj.optString("downloadUrl"),
-                obj.optString("repository")
-            )
-        }
-    } catch (_: Exception) {
-        emptyList()
+private fun loadRepositories(context: Context): List<RepositoryInfo> = try {
+    val a = JSONArray(context.getSharedPreferences("reelnest", 0)
+        .getString("repositories", "[]") ?: "[]")
+    (0 until a.length()).mapNotNull {
+        val o = a.optJSONObject(it) ?: return@mapNotNull null
+        RepositoryInfo(o.optString("name"), o.optString("url"))
     }
+} catch (_: Exception) { emptyList() }
+
+private fun saveRepositories(context: Context, list: List<RepositoryInfo>) {
+    val a = JSONArray()
+    list.forEach { a.put(JSONObject().put("name", it.name).put("url", it.url)) }
+    context.getSharedPreferences("reelnest", 0).edit()
+        .putString("repositories", a.toString()).apply()
 }
+
+private fun loadPlugins(context: Context): List<PluginInfo> = try {
+    val a = JSONArray(context.getSharedPreferences("reelnest", 0)
+        .getString("plugins", "[]") ?: "[]")
+    (0 until a.length()).mapNotNull {
+        val o = a.optJSONObject(it) ?: return@mapNotNull null
+        PluginInfo(o.optString("id"), o.optString("name"), o.optString("version"),
+            o.optString("description"), o.optString("downloadUrl"), o.optString("repository"))
+    }
+} catch (_: Exception) { emptyList() }
 
 private fun savePlugins(context: Context, list: List<PluginInfo>) {
-    val array = JSONArray()
-
+    val a = JSONArray()
     list.forEach {
-        array.put(JSONObject().apply {
-            put("id", it.id)
-            put("name", it.name)
-            put("version", it.version)
-            put("description", it.description)
-            put("downloadUrl", it.downloadUrl)
+        a.put(JSONObject().apply {
+            put("id", it.id); put("name", it.name); put("version", it.version)
+            put("description", it.description); put("downloadUrl", it.downloadUrl)
             put("repository", it.repository)
         })
     }
-
-    context.getSharedPreferences("reelnest", Context.MODE_PRIVATE)
-        .edit()
-        .putString("plugins", array.toString())
-        .apply()
+    context.getSharedPreferences("reelnest", 0).edit()
+        .putString("plugins", a.toString()).apply()
 }
 
-private suspend fun fetchRepository(
-    url: String
-): Pair<String, List<PluginInfo>> {
+private suspend fun fetchRepository(url: String): Pair<String, List<PluginInfo>> {
     val json = getJson(url)
     val name = json.optString("name", "Plugin Repository")
-    val array = json.optJSONArray("plugins")
-        ?: throw Exception("Repository has no plugins list.")
-
-    val plugins = (0 until array.length()).mapNotNull { index ->
-        val plugin = array.optJSONObject(index)
-            ?: return@mapNotNull null
-
-        val id = plugin.optString("id")
-        val pluginName = plugin.optString("name")
-
-        if (id.isBlank() || pluginName.isBlank()) {
-            null
-        } else {
-            PluginInfo(
-                id,
-                pluginName,
-                plugin.optString("version", "1.0"),
-                plugin.optString("description"),
-                plugin.optString("downloadUrl"),
-                url
-            )
-        }
+    val array = json.optJSONArray("plugins") ?: throw Exception("Repository has no plugins list.")
+    val list = (0 until array.length()).mapNotNull {
+        val o = array.optJSONObject(it) ?: return@mapNotNull null
+        val id = o.optString("id")
+        val pluginName = o.optString("name")
+        if (id.isBlank() || pluginName.isBlank()) null else PluginInfo(
+            id, pluginName, o.optString("version", "1.0"),
+            o.optString("description"), o.optString("downloadUrl"), url
+        )
     }
-
-    return Pair(name, plugins)
+    return Pair(name, list)
 }
-
-/* ---------------- MAIN ACTIVITY ---------------- */
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -534,9 +502,12 @@ fun ReelNestApp() {
     val scope = rememberCoroutineScope()
 
     var tab by remember { mutableStateOf("Home") }
+    var trending by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
     var movies by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
     var series by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
-    var results by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
+    var providerRows by remember { mutableStateOf<Map<String, List<CatalogItem>>>(emptyMap()) }
+    var searchResults by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
+    var query by remember { mutableStateOf("") }
 
     var saved by remember { mutableStateOf(loadSaved(context)) }
     var addons by remember { mutableStateOf(loadAddons(context)) }
@@ -544,20 +515,21 @@ fun ReelNestApp() {
     var plugins by remember { mutableStateOf(loadPlugins(context)) }
     var foundPlugins by remember { mutableStateOf<List<PluginInfo>>(emptyList()) }
 
-    var query by remember { mutableStateOf("") }
     var selected by remember { mutableStateOf<CatalogItem?>(null) }
-    var loading by remember { mutableStateOf(false) }
-    var message by remember { mutableStateOf("") }
-
     var streamItem by remember { mutableStateOf<CatalogItem?>(null) }
     var streams by remember { mutableStateOf<List<StreamSource>>(emptyList()) }
     var streamErrors by remember { mutableStateOf<List<String>>(emptyList()) }
-    var streamLoading by remember { mutableStateOf(false) }
-    var playingStream by remember { mutableStateOf<StreamSource?>(null) }
+    var playing by remember { mutableStateOf<StreamSource?>(null) }
+    var loading by remember { mutableStateOf(true) }
+    var message by remember { mutableStateOf("") }
 
     LaunchedEffect(Unit) {
-        movies = fetchCatalog("movie")
-        series = fetchCatalog("series")
+        loading = true
+        trending = fetchTrending()
+        movies = tmdbList("/movie/popular", "movie")
+        series = tmdbList("/tv/popular", "series")
+        providerRows = fetchProviderRows()
+        loading = false
     }
 
     MaterialTheme(
@@ -572,32 +544,19 @@ fun ReelNestApp() {
         Scaffold(
             containerColor = DARK,
             bottomBar = {
-                if (selected == null && streamItem == null && playingStream == null) {
+                if (selected == null && streamItem == null && playing == null) {
                     NavigationBar(containerColor = Color(0xFF181820)) {
-                        val tabs = listOf(
-                            "Home", "Discover", "Search",
-                            "My List", "Add-ons", "Plugins"
-                        )
-
+                        val tabs = listOf("Home", "Discover", "Search", "My List", "Add-ons", "Plugins")
                         val icons = listOf(
-                            Icons.Default.Home,
-                            Icons.Default.Explore,
-                            Icons.Default.Search,
-                            Icons.Default.Favorite,
-                            Icons.Default.Extension,
-                            Icons.Default.Settings
+                            Icons.Default.Home, Icons.Default.Explore,
+                            Icons.Default.Search, Icons.Default.Favorite,
+                            Icons.Default.Extension, Icons.Default.Settings
                         )
-
                         tabs.forEachIndexed { index, name ->
                             NavigationBarItem(
                                 selected = tab == name,
-                                onClick = {
-                                    tab = name
-                                    message = ""
-                                },
-                                icon = {
-                                    Icon(icons[index], contentDescription = name)
-                                },
+                                onClick = { tab = name; message = "" },
+                                icon = { Icon(icons[index], contentDescription = name) },
                                 label = { Text(name, fontSize = 9.sp) }
                             )
                         }
@@ -605,361 +564,232 @@ fun ReelNestApp() {
                 }
             }
         ) { padding ->
-
             when {
-                playingStream != null -> {
-                    PlayerScreen(
-                        stream = playingStream!!,
-                        title = streamItem?.name ?: "ReelNest Player",
-                        onBack = { playingStream = null }
-                    )
-                }
+                playing != null -> PlayerScreen(
+                    stream = playing!!,
+                    title = streamItem?.name ?: "ReelNest",
+                    onBack = { playing = null }
+                )
 
-                streamItem != null -> {
-                    StreamSelectionScreen(
-                        item = streamItem!!,
-                        streams = streams,
-                        errors = streamErrors,
-                        loading = streamLoading,
-                        onBack = {
-                            streamItem = null
-                            streams = emptyList()
-                            streamErrors = emptyList()
-                        },
-                        onPlay = { playingStream = it }
-                    )
-                }
+                streamItem != null -> StreamSelectionScreen(
+                    item = streamItem!!,
+                    streams = streams,
+                    errors = streamErrors,
+                    loading = loading,
+                    onBack = {
+                        streamItem = null
+                        streams = emptyList()
+                        streamErrors = emptyList()
+                    },
+                    onPlay = { playing = it }
+                )
 
-                selected != null -> {
-                    DetailScreen(
-                        item = selected!!,
-                        saved = saved.any {
-                            it.id == selected!!.id &&
-                                it.type == selected!!.type
-                        },
-                        onBack = { selected = null },
-                        onSave = {
-                            val item = selected!!
-                            saved = if (
-                                saved.any {
-                                    it.id == item.id && it.type == item.type
-                                }
-                            ) {
-                                saved.filterNot {
-                                    it.id == item.id && it.type == item.type
-                                }
-                            } else {
-                                saved + item
-                            }
-                            saveSaved(context, saved)
-                        },
-                        onPlay = { item ->
-                            selected = null
-                            streamItem = item
-                            streams = emptyList()
-                            streamErrors = emptyList()
-                            streamLoading = true
+                selected != null -> DetailScreen(
+                    item = selected!!,
+                    saved = saved.any { it.id == selected!!.id && it.type == selected!!.type },
+                    onBack = { selected = null },
+                    onSave = {
+                        val item = selected!!
+                        saved = if (saved.any { it.id == item.id && it.type == item.type }) {
+                            saved.filterNot { it.id == item.id && it.type == item.type }
+                        } else saved + item
+                        saveSaved(context, saved)
+                    },
+                    onPlay = { item ->
+                        streamItem = item
+                        selected = null
+                        loading = true
+                        scope.launch {
+                            val result = fetchAddonStreams(addons, item)
+                            streams = result.first
+                            streamErrors = result.second
+                            loading = false
+                        }
+                    },
+                    onEpisode = { episode, parent ->
+                        val episodeItem = parent.copy(
+                            id = parent.imdbId,
+                            name = "${parent.name} - ${episode.title}"
+                        )
+                        streamItem = episodeItem
+                        selected = null
+                        loading = true
+                        scope.launch {
+                            val result = fetchAddonStreams(addons, episodeItem)
+                            streams = result.first
+                            streamErrors = result.second
+                            loading = false
+                        }
+                    },
+                    modifier = Modifier.padding(padding)
+                )
 
-                            scope.launch {
-                                val result = fetchAddonStreams(addons, item)
-                                streams = result.first
-                                streamErrors = result.second
-                                streamLoading = false
-                            }
-                        },
-                        onEpisode = { episode, parent ->
-                            val episodeItem = CatalogItem(
-                                id = episode.id,
-                                type = "series",
-                                name = "${parent.name} - ${episode.title}",
-                                poster = parent.poster
-                            )
-
-                            selected = null
-                            streamItem = episodeItem
-                            streams = emptyList()
-                            streamErrors = emptyList()
-                            streamLoading = true
-
-                            scope.launch {
-                                val result = fetchAddonStreams(addons, episodeItem)
-                                streams = result.first
-                                streamErrors = result.second
-                                streamLoading = false
-                            }
-                        },
-                        modifier = Modifier.padding(padding)
-                    )
-                }
-
-                else -> {
-                    Column(
-                        Modifier.fillMaxSize().padding(padding)
+                else -> Column(Modifier.fillMaxSize().padding(padding)) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 18.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(16.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "R",
-                                color = RED,
-                                fontSize = 38.sp,
-                                fontWeight = FontWeight.Black
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                "ReelNest",
-                                fontSize = 25.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        Text("R", color = RED, fontSize = 40.sp, fontWeight = FontWeight.Black)
+                        Spacer(Modifier.width(9.dp))
+                        Text("ReelNest", fontSize = 25.sp, fontWeight = FontWeight.Bold)
+                        Spacer(Modifier.weight(1f))
+                        Icon(Icons.Default.Cast, contentDescription = "Cast", tint = Color.LightGray)
+                    }
 
-                        when (tab) {
-                            "Home" -> {
-                                LazyColumn(
-                                    contentPadding = PaddingValues(14.dp)
-                                ) {
-                                    item {
-                                        Text(
-                                            "Discover something amazing.",
-                                            fontSize = 20.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Spacer(Modifier.height(18.dp))
-                                        Text(
-                                            "Popular Movies",
-                                            fontSize = 19.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    items(movies.take(15)) { item ->
-                                        CatalogCard(item) {
-                                            openDetails(item, scope) {
-                                                selected = it
-                                            }
+                    when (tab) {
+                        "Home" -> {
+                            LazyColumn(contentPadding = PaddingValues(bottom = 20.dp)) {
+                                item {
+                                    Box(
+                                        Modifier.fillMaxWidth().padding(horizontal = 14.dp)
+                                            .height(175.dp)
+                                            .background(
+                                                Color(0xFF30121C),
+                                                RoundedCornerShape(18.dp)
+                                            ),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        Column(Modifier.padding(18.dp)) {
+                                            Text("WELCOME TO", color = Color.LightGray, fontSize = 11.sp)
+                                            Text("REELNEST", fontSize = 31.sp, color = Color.White,
+                                                fontWeight = FontWeight.Black)
+                                            Text("Your next favourite story starts here.",
+                                                color = Color.LightGray)
                                         }
                                     }
+                                    Spacer(Modifier.height(16.dp))
+                                }
 
+                                item {
+                                    PosterRow("Trending This Week", trending) { openItem(it, scope) { selected = it } }
+                                }
+                                item {
+                                    PosterRow("Popular Movies", movies) { openItem(it, scope) { selected = it } }
+                                }
+                                item {
+                                    PosterRow("Popular Series", series) { openItem(it, scope) { selected = it } }
+                                }
+                                providerRows.forEach { (name, list) ->
                                     item {
-                                        Spacer(Modifier.height(16.dp))
-                                        Text(
-                                            "Popular Series",
-                                            fontSize = 19.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                    }
-
-                                    items(series.take(15)) { item ->
-                                        CatalogCard(item) {
-                                            openDetails(item, scope) {
-                                                selected = it
-                                            }
+                                        PosterRow("$name in Kenya", list) {
+                                            openItem(it, scope) { selected = it }
                                         }
                                     }
                                 }
-                            }
-
-                            "Discover" -> {
-                                var filter by remember { mutableStateOf("All") }
-
-                                Column {
-                                    Row(
-                                        Modifier.padding(10.dp),
-                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        listOf("All", "Movies", "Series").forEach {
-                                            FilterChip(
-                                                selected = filter == it,
-                                                onClick = { filter = it },
-                                                label = { Text(it) }
-                                            )
-                                        }
-                                    }
-
-                                    val list = when (filter) {
-                                        "Movies" -> movies
-                                        "Series" -> series
-                                        else -> movies + series
-                                    }
-
-                                    LazyColumn(
-                                        contentPadding = PaddingValues(12.dp)
-                                    ) {
-                                        items(list) { item ->
-                                            CatalogCard(item) {
-                                                openDetails(item, scope) {
-                                                    selected = it
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            "Search" -> {
-                                Column(Modifier.padding(16.dp)) {
+                                item {
                                     Text(
-                                        "Find your next watch",
-                                        fontSize = 21.sp,
-                                        fontWeight = FontWeight.Bold
+                                        "Streaming availability is supplied by TMDB for Kenya. Some services may not appear if TMDB has no listing for this region.",
+                                        color = Color.Gray,
+                                        fontSize = 11.sp,
+                                        modifier = Modifier.padding(16.dp)
                                     )
-
-                                    OutlinedTextField(
-                                        value = query,
-                                        onValueChange = { query = it },
-                                        modifier = Modifier.fillMaxWidth(),
-                                        placeholder = {
-                                            Text("Search movies or series")
-                                        },
-                                        singleLine = true,
-                                        trailingIcon = {
-                                            IconButton(
-                                                onClick = {
-                                                    scope.launch {
-                                                        loading = true
-                                                        results =
-                                                            searchCatalog("movie", query) +
-                                                            searchCatalog("series", query)
-                                                        loading = false
-                                                        message =
-                                                            if (results.isEmpty()) "No results found."
-                                                            else ""
-                                                    }
-                                                }
-                                            ) {
-                                                Icon(
-                                                    Icons.Default.Search,
-                                                    contentDescription = "Search"
-                                                )
-                                            }
-                                        }
-                                    )
-
-                                    if (loading) {
-                                        CircularProgressIndicator()
-                                    }
-
-                                    Text(message, color = RED)
-
-                                    LazyColumn {
-                                        items(results) { item ->
-                                            CatalogCard(item) {
-                                                openDetails(item, scope) {
-                                                    selected = it
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
-                            }
-
-                            "My List" -> {
-                                if (saved.isEmpty()) {
-                                    EmptyMessage(
-                                        "Your list is empty. Save movies and series to find them here."
-                                    )
-                                } else {
-                                    LazyColumn(
-                                        contentPadding = PaddingValues(12.dp)
-                                    ) {
-                                        items(saved) { item ->
-                                            CatalogCard(item) {
-                                                openDetails(item, scope) {
-                                                    selected = it
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            "Add-ons" -> {
-                                AddonsScreen(
-                                    addons = addons,
-                                    message = message,
-                                    loading = loading,
-                                    onInstall = { url ->
-                                        scope.launch {
-                                            loading = true
-                                            message = "Checking manifest..."
-
-                                            try {
-                                                val addon = installAddon(url)
-
-                                                if (addons.any { it.id == addon.id }) {
-                                                    message = "This add-on is already installed."
-                                                } else {
-                                                    addons = addons + addon
-                                                    saveAddons(context, addons)
-                                                    message = "${addon.name} installed successfully!"
-                                                }
-                                            } catch (e: Exception) {
-                                                message = e.message ?: "Installation failed."
-                                            }
-
-                                            loading = false
-                                        }
-                                    },
-                                    onRemove = { addon ->
-                                        addons = addons.filterNot { it.id == addon.id }
-                                        saveAddons(context, addons)
-                                        message = "${addon.name} removed."
-                                    }
-                                )
-                            }
-
-                            "Plugins" -> {
-                                PluginsScreen(
-                                    repositories = repositories,
-                                    plugins = plugins,
-                                    foundPlugins = foundPlugins,
-                                    message = message,
-                                    loading = loading,
-                                    onAddRepository = { url ->
-                                        scope.launch {
-                                            loading = true
-                                            message = "Checking repository..."
-
-                                            try {
-                                                val (name, found) = fetchRepository(url)
-                                                foundPlugins = found
-                                                repositories =
-                                                    repositories.filterNot { it.url == url } +
-                                                        RepositoryInfo(name, url)
-                                                saveRepositories(context, repositories)
-                                                message = "$name added. Found ${found.size} plugins."
-                                            } catch (e: Exception) {
-                                                message = e.message ?: "Repository failed."
-                                            }
-
-                                            loading = false
-                                        }
-                                    },
-                                    onInstallPlugin = { plugin ->
-                                        if (plugins.any { it.id == plugin.id }) {
-                                            message = "Plugin already installed."
-                                        } else {
-                                            plugins = plugins + plugin
-                                            savePlugins(context, plugins)
-                                            message = "${plugin.name} added."
-                                        }
-                                    },
-                                    onRemovePlugin = { plugin ->
-                                        plugins = plugins.filterNot { it.id == plugin.id }
-                                        savePlugins(context, plugins)
-                                        message = "${plugin.name} removed."
-                                    },
-                                    onRemoveRepository = { repo ->
-                                        repositories = repositories.filterNot {
-                                            it.url == repo.url
-                                        }
-                                        saveRepositories(context, repositories)
-                                        message = "Repository removed."
-                                    }
-                                )
                             }
                         }
+
+                        "Discover" -> {
+                            LazyColumn(contentPadding = PaddingValues(12.dp)) {
+                                item { PosterRow("Trending", trending) { openItem(it, scope) { selected = it } } }
+                                item { PosterRow("Movies", movies) { openItem(it, scope) { selected = it } } }
+                                item { PosterRow("Series", series) { openItem(it, scope) { selected = it } } }
+                            }
+                        }
+
+                        "Search" -> Column(Modifier.padding(16.dp)) {
+                            Text("Find your next watch", fontSize = 22.sp, fontWeight = FontWeight.Bold)
+                            Spacer(Modifier.height(10.dp))
+                            OutlinedTextField(
+                                value = query,
+                                onValueChange = { query = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                singleLine = true,
+                                placeholder = { Text("Search movies and series") },
+                                trailingIcon = {
+                                    IconButton(onClick = {
+                                        scope.launch {
+                                            loading = true
+                                            searchResults = searchTmdb(query)
+                                            loading = false
+                                        }
+                                    }) { Icon(Icons.Default.Search, contentDescription = "Search") }
+                                }
+                            )
+                            if (loading) CircularProgressIndicator()
+                            LazyColumn {
+                                items(searchResults) {
+                                    CatalogCard(it) { openItem(it, scope) { selected = it } }
+                                }
+                            }
+                        }
+
+                        "My List" -> {
+                            if (saved.isEmpty()) EmptyMessage("Your list is empty. Save titles to find them here.")
+                            else LazyColumn(contentPadding = PaddingValues(12.dp)) {
+                                items(saved) { item ->
+                                    CatalogCard(item) { openItem(item, scope) { selected = it } }
+                                }
+                            }
+                        }
+
+                        "Add-ons" -> AddonsScreen(
+                            addons, message, loading,
+                            onInstall = { url ->
+                                scope.launch {
+                                    loading = true
+                                    try {
+                                        val addon = installAddon(url)
+                                        if (addons.none { it.id == addon.id }) {
+                                            addons = addons + addon
+                                            saveAddons(context, addons)
+                                            message = "${addon.name} installed!"
+                                        } else message = "Already installed."
+                                    } catch (e: Exception) {
+                                        message = e.message ?: "Installation failed."
+                                    }
+                                    loading = false
+                                }
+                            },
+                            onRemove = {
+                                addons = addons.filterNot { a -> a.id == it.id }
+                                saveAddons(context, addons)
+                                message = "${it.name} removed."
+                            }
+                        )
+
+                        "Plugins" -> PluginsScreen(
+                            repositories, plugins, foundPlugins, message, loading,
+                            onAddRepository = { url ->
+                                scope.launch {
+                                    loading = true
+                                    try {
+                                        val result = fetchRepository(url)
+                                        foundPlugins = result.second
+                                        repositories = repositories.filterNot { it.url == url } +
+                                            RepositoryInfo(result.first, url)
+                                        saveRepositories(context, repositories)
+                                        message = "${result.first} added."
+                                    } catch (e: Exception) {
+                                        message = e.message ?: "Repository failed."
+                                    }
+                                    loading = false
+                                }
+                            },
+                            onInstallPlugin = {
+                                if (plugins.none { p -> p.id == it.id }) {
+                                    plugins = plugins + it
+                                    savePlugins(context, plugins)
+                                    message = "${it.name} installed."
+                                }
+                            },
+                            onRemovePlugin = {
+                                plugins = plugins.filterNot { p -> p.id == it.id }
+                                savePlugins(context, plugins)
+                            },
+                            onRemoveRepository = {
+                                repositories = repositories.filterNot { r -> r.url == it.url }
+                                saveRepositories(context, repositories)
+                            }
+                        )
                     }
                 }
             }
@@ -967,18 +797,153 @@ fun ReelNestApp() {
     }
 }
 
-private fun openDetails(
+private fun openItem(
     item: CatalogItem,
     scope: kotlinx.coroutines.CoroutineScope,
     onSelected: (CatalogItem) -> Unit
 ) {
     onSelected(item)
-    scope.launch {
-        fetchDetails(item)?.let { onSelected(it) }
+    scope.launch { fetchDetails(item)?.let(onSelected) }
+}
+
+@Composable
+fun PosterRow(
+    title: String,
+    items: List<CatalogItem>,
+    onClick: (CatalogItem) -> Unit
+) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(title, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            Spacer(Modifier.weight(1f))
+            Text("See all", color = RED, fontSize = 12.sp)
+        }
+        Spacer(Modifier.height(9.dp))
+        if (items.isEmpty()) {
+            Text("No titles available right now.", color = Color.Gray,
+                modifier = Modifier.padding(horizontal = 14.dp))
+        } else {
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items.take(20).forEach { item ->
+                    Column(
+                        Modifier.width(112.dp).clickable { onClick(item) }
+                    ) {
+                        AsyncImage(
+                            model = item.poster,
+                            contentDescription = item.name,
+                            modifier = Modifier.fillMaxWidth().height(158.dp)
+                                .background(CARD, RoundedCornerShape(9.dp)),
+                            contentScale = ContentScale.Crop
+                        )
+                        Spacer(Modifier.height(5.dp))
+                        Text(item.name, fontSize = 12.sp, fontWeight = FontWeight.SemiBold,
+                            maxLines = 2, minLines = 2)
+                        Text(item.year, fontSize = 10.sp, color = Color.Gray)
+                    }
+                }
+            }
+        }
     }
 }
 
-/* ---------------- ADD-ON SCREEN ---------------- */
+@Composable
+fun CatalogCard(item: CatalogItem, onClick: () -> Unit) {
+    Row(
+        Modifier.fillMaxWidth().padding(bottom = 10.dp)
+            .background(CARD, RoundedCornerShape(12.dp))
+            .clickable { onClick() }.padding(9.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AsyncImage(
+            item.poster, item.name,
+            Modifier.width(78.dp).height(112.dp),
+            contentScale = ContentScale.Crop
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Text(item.name, fontWeight = FontWeight.Bold)
+            Text(item.year, color = Color.LightGray, fontSize = 12.sp)
+            Text(if (item.type == "series") "Series" else "Movie",
+                color = RED, fontSize = 12.sp)
+            if (item.rating.isNotBlank()) Text("★ ${item.rating}", color = Color(0xFFFFC857))
+        }
+        Icon(Icons.Default.ChevronRight, contentDescription = null)
+    }
+}
+
+@Composable
+fun DetailScreen(
+    item: CatalogItem,
+    saved: Boolean,
+    onBack: () -> Unit,
+    onSave: () -> Unit,
+    onPlay: (CatalogItem) -> Unit,
+    onEpisode: (Episode, CatalogItem) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier.fillMaxSize()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, contentDescription = "Back")
+            }
+            Text("Details", fontWeight = FontWeight.Bold)
+        }
+        LazyColumn(contentPadding = PaddingValues(16.dp)) {
+            item {
+                AsyncImage(
+                    item.poster, item.name,
+                    Modifier.fillMaxWidth().height(300.dp),
+                    contentScale = ContentScale.Fit
+                )
+                Spacer(Modifier.height(12.dp))
+                Text(item.name, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Text("${item.year} • ${item.type}", color = Color.LightGray)
+                if (item.rating.isNotBlank()) Text("★ ${item.rating}", color = Color(0xFFFFC857))
+                Spacer(Modifier.height(12.dp))
+                Button(onClick = { onPlay(item) }, Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.PlayArrow, contentDescription = null)
+                    Text("Find streams")
+                }
+                OutlinedButton(onClick = onSave, Modifier.fillMaxWidth()) {
+                    Text(if (saved) "Remove from My List" else "Add to My List")
+                }
+                Spacer(Modifier.height(14.dp))
+                Text("Overview", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                Text(item.description.ifBlank { "No overview available." }, color = Color.LightGray)
+                if (item.genres.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text("Genres", fontWeight = FontWeight.Bold)
+                    Text(item.genres.joinToString(" • "))
+                }
+                if (item.type == "series") {
+                    Spacer(Modifier.height(20.dp))
+                    Text("Episodes (${item.episodes.size})", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+            items(item.episodes) { ep ->
+                Card(Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                    colors = CardDefaults.cardColors(containerColor = CARD)) {
+                    Row(Modifier.padding(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Season ${ep.season} • Episode ${ep.number}", color = RED, fontSize = 12.sp)
+                            Text(ep.title, fontWeight = FontWeight.Bold)
+                        }
+                        IconButton(onClick = { onEpisode(ep, item) }) {
+                            Icon(Icons.Default.PlayArrow, contentDescription = "Play episode")
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
 
 @Composable
 fun AddonsScreen(
@@ -989,92 +954,33 @@ fun AddonsScreen(
     onRemove: (AddonInfo) -> Unit
 ) {
     var url by remember { mutableStateOf("") }
-
-    Column(
-        Modifier.fillMaxSize().padding(16.dp)
-    ) {
-        Text(
-            "Add-ons Manager",
-            fontSize = 23.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        Text(
-            "Install compatible Stremio add-ons using their manifest URL.",
-            color = Color.LightGray
-        )
-
-        Spacer(Modifier.height(14.dp))
-
-        OutlinedTextField(
-            value = url,
-            onValueChange = { url = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Manifest URL") },
-            placeholder = { Text("https://example.com/manifest.json") },
-            singleLine = true
-        )
-
-        Button(
-            onClick = { onInstall(url) },
-            enabled = url.isNotBlank() && !loading,
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            if (loading) {
-                CircularProgressIndicator(
-                    Modifier.size(18.dp),
-                    strokeWidth = 2.dp
-                )
-                Spacer(Modifier.width(8.dp))
-            }
-            Text("Install add-on")
-        }
-
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Text("Add-ons Manager", fontSize = 23.sp, fontWeight = FontWeight.Bold)
+        Text("Install compatible Stremio add-ons using their manifest URL.",
+            color = Color.LightGray)
+        Spacer(Modifier.height(12.dp))
+        OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(),
+            label = { Text("Manifest URL") }, singleLine = true)
+        Button(onClick = { onInstall(url) }, enabled = url.isNotBlank() && !loading,
+            Modifier.fillMaxWidth()) { Text("Install add-on") }
+        if (loading) CircularProgressIndicator()
         Text(message, color = RED)
-
-        Spacer(Modifier.height(16.dp))
-
-        Text(
-            "Installed Add-ons (${addons.size})",
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        if (addons.isEmpty()) {
-            EmptyMessage("No add-ons installed yet.")
-        } else {
-            LazyColumn {
-                items(addons) { addon ->
-                    Card(
-                        Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                        colors = CardDefaults.cardColors(containerColor = CARD)
-                    ) {
-                        Column(Modifier.padding(14.dp)) {
-                            Text(addon.name, fontWeight = FontWeight.Bold)
-                            Text("Version: ${addon.version}")
-
-                            if (addon.description.isNotBlank()) {
-                                Text(addon.description, color = Color.LightGray)
-                            }
-
-                            Text(
-                                addon.url,
-                                color = Color.Gray,
-                                fontSize = 11.sp
-                            )
-
-                            TextButton(onClick = { onRemove(addon) }) {
-                                Text("Uninstall")
-                            }
-                        }
+        Text("Installed Add-ons (${addons.size})", fontWeight = FontWeight.Bold)
+        LazyColumn {
+            items(addons) { addon ->
+                Card(Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                    colors = CardDefaults.cardColors(containerColor = CARD)) {
+                    Column(Modifier.padding(12.dp)) {
+                        Text(addon.name, fontWeight = FontWeight.Bold)
+                        Text("Version ${addon.version}")
+                        Text(addon.description, color = Color.LightGray)
+                        TextButton(onClick = { onRemove(addon) }) { Text("Uninstall") }
                     }
                 }
             }
         }
     }
 }
-
-/* ---------------- STREAM SELECTION ---------------- */
 
 @Composable
 fun StreamSelectionScreen(
@@ -1085,65 +991,29 @@ fun StreamSelectionScreen(
     onBack: () -> Unit,
     onPlay: (StreamSource) -> Unit
 ) {
-    Column(
-        Modifier.fillMaxSize().padding(16.dp)
-    ) {
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Default.ArrowBack, contentDescription = "Back")
-            }
-
-            Text(
-                "Choose a source",
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold
-            )
+            IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = "Back") }
+            Text("Choose a source", fontSize = 22.sp, fontWeight = FontWeight.Bold)
         }
-
         Text(item.name, color = Color.LightGray)
-
-        Spacer(Modifier.height(16.dp))
-
         if (loading) {
             CircularProgressIndicator()
             Text("Checking installed add-ons...")
         } else if (streams.isEmpty()) {
-            Text(
-                "No directly playable sources were returned.",
-                fontWeight = FontWeight.Bold
-            )
-            Spacer(Modifier.height(8.dp))
-            Text(
-                "Some add-ons return torrent hashes, external links or sources requiring special services. Those are not playable in this first player build.",
-                color = Color.LightGray
-            )
+            Text("No directly playable sources were returned.", fontWeight = FontWeight.Bold)
+            Text("Some add-ons provide external links or formats this player cannot play.",
+                color = Color.LightGray)
         } else {
-            Text(
-                "${streams.size} playable source(s) found",
-                color = RED
-            )
-
+            Text("${streams.size} playable source(s)", color = RED)
             LazyColumn {
                 items(streams) { stream ->
-                    Card(
-                        Modifier.fillMaxWidth().padding(vertical = 6.dp),
-                        colors = CardDefaults.cardColors(containerColor = CARD)
-                    ) {
-                        Column(Modifier.padding(14.dp)) {
-                            Text(
-                                stream.name,
-                                fontWeight = FontWeight.Bold
-                            )
+                    Card(Modifier.fillMaxWidth().padding(vertical = 5.dp),
+                        colors = CardDefaults.cardColors(containerColor = CARD)) {
+                        Column(Modifier.padding(12.dp)) {
+                            Text(stream.name, fontWeight = FontWeight.Bold)
                             Text(stream.title, color = Color.LightGray)
-
-                            Button(
-                                onClick = { onPlay(stream) },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Icon(
-                                    Icons.Default.PlayArrow,
-                                    contentDescription = null
-                                )
+                            Button(onClick = { onPlay(stream) }, Modifier.fillMaxWidth()) {
                                 Text("Play source")
                             }
                         }
@@ -1151,28 +1021,13 @@ fun StreamSelectionScreen(
                 }
             }
         }
-
-        if (errors.isNotEmpty()) {
-            Spacer(Modifier.height(12.dp))
-            Text("Some add-ons could not respond:", color = RED)
-
-            errors.take(5).forEach {
-                Text(it, color = Color.LightGray, fontSize = 12.sp)
-            }
-        }
+        errors.take(5).forEach { Text(it, color = Color.LightGray, fontSize = 11.sp) }
     }
 }
 
-/* ---------------- VIDEO PLAYER ---------------- */
-
 @Composable
-fun PlayerScreen(
-    stream: StreamSource,
-    title: String,
-    onBack: () -> Unit
-) {
+fun PlayerScreen(stream: StreamSource, title: String, onBack: () -> Unit) {
     val context = LocalContext.current
-
     val player = remember(stream.url) {
         ExoPlayer.Builder(context).build().apply {
             setMediaItem(MediaItem.fromUri(stream.url))
@@ -1180,148 +1035,72 @@ fun PlayerScreen(
             playWhenReady = true
         }
     }
-
     var showTracks by remember { mutableStateOf(false) }
     var trackType by remember { mutableIntStateOf(C.TRACK_TYPE_AUDIO) }
 
     DisposableEffect(player) {
-        onDispose {
-            player.release()
-        }
+        onDispose { player.release() }
     }
 
-    Column(
-        Modifier.fillMaxSize().background(Color.Black)
-    ) {
-        Row(
-            Modifier.fillMaxWidth().background(Color(0xFF181820)),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+    Column(Modifier.fillMaxSize().background(Color.Black)) {
+        Row(Modifier.fillMaxWidth().background(Color(0xFF181820)),
+            verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) {
-                Icon(
-                    Icons.Default.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White
-                )
+                Icon(Icons.Default.ArrowBack, contentDescription = "Back", tint = Color.White)
             }
-
-            Text(
-                title,
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f)
-            )
+            Text(title, color = Color.White, fontWeight = FontWeight.Bold)
         }
-
         AndroidView(
-            factory = { viewContext ->
-                PlayerView(viewContext).apply {
-                    this.player = player
-                    useController = true
-                    setShowSubtitleButton(true)
-                }
-            },
+            factory = { PlayerView(it).apply {
+                this.player = player
+                useController = true
+                setShowSubtitleButton(true)
+            } },
             modifier = Modifier.fillMaxWidth().weight(1f)
         )
-
-        Row(
-            Modifier.fillMaxWidth().padding(12.dp),
-            horizontalArrangement = Arrangement.SpaceEvenly
-        ) {
-            Button(onClick = {
-                trackType = C.TRACK_TYPE_AUDIO
-                showTracks = true
-            }) {
-                Text("Audio")
-            }
-
-            Button(onClick = {
-                trackType = C.TRACK_TYPE_TEXT
-                showTracks = true
-            }) {
-                Text("Subtitles")
-            }
+        Row(Modifier.fillMaxWidth().padding(10.dp),
+            horizontalArrangement = Arrangement.SpaceEvenly) {
+            Button(onClick = { trackType = C.TRACK_TYPE_AUDIO; showTracks = true }) { Text("Audio") }
+            Button(onClick = { trackType = C.TRACK_TYPE_TEXT; showTracks = true }) { Text("Subtitles") }
         }
-
         if (showTracks) {
             AlertDialog(
                 onDismissRequest = { showTracks = false },
-                title = {
-                    Text(
-                        if (trackType == C.TRACK_TYPE_AUDIO) {
-                            "Audio tracks"
-                        } else {
-                            "Subtitle tracks"
-                        }
-                    )
-                },
+                title = { Text(if (trackType == C.TRACK_TYPE_AUDIO) "Audio tracks" else "Subtitle tracks") },
                 text = {
                     Column {
-                        TextButton(
-                            onClick = {
-                                player.trackSelectionParameters =
-                                    player.trackSelectionParameters
-                                        .buildUpon()
-                                        .setTrackTypeDisabled(trackType, true)
-                                        .build()
-                                showTracks = false
-                            }
-                        ) {
-                            Text(
-                                if (trackType == C.TRACK_TYPE_TEXT) {
-                                    "Turn subtitles off"
-                                } else {
-                                    "Disable this track type"
-                                }
-                            )
-                        }
+                        TextButton(onClick = {
+                            player.trackSelectionParameters = player.trackSelectionParameters
+                                .buildUpon().setTrackTypeDisabled(trackType, true).build()
+                            showTracks = false
+                        }) { Text("Turn off") }
 
                         player.currentTracks.groups.forEach { group ->
                             if (group.type == trackType) {
-                                for (index in 0 until group.length) {
-                                    val format =
-                                        group.getTrackFormat(index)
-
-                                    val label = format.label
-                                        ?: format.language
-                                        ?: "Track ${index + 1}"
-
-                                    TextButton(
-                                        onClick = {
-                                            player.trackSelectionParameters =
-                                                player.trackSelectionParameters
-                                                    .buildUpon()
-                                                    .setTrackTypeDisabled(trackType, false)
-                                                    .clearOverridesOfType(trackType)
-                                                    .addOverride(
-                                                        TrackSelectionOverride(
-                                                            group.mediaTrackGroup,
-                                                            index
-                                                        )
-                                                    )
-                                                    .build()
-
-                                            showTracks = false
-                                        }
-                                    ) {
-                                        Text(label)
-                                    }
+                                for (i in 0 until group.length) {
+                                    val format = group.getTrackFormat(i)
+                                    val label = format.label ?: format.language ?: "Track ${i + 1}"
+                                    TextButton(onClick = {
+                                        player.trackSelectionParameters = player.trackSelectionParameters
+                                            .buildUpon()
+                                            .setTrackTypeDisabled(trackType, false)
+                                            .clearOverridesOfType(trackType)
+                                            .addOverride(TrackSelectionOverride(group.mediaTrackGroup, i))
+                                            .build()
+                                        showTracks = false
+                                    }) { Text(label) }
                                 }
                             }
                         }
                     }
                 },
                 confirmButton = {
-                    TextButton(onClick = { showTracks = false }) {
-                        Text("Close")
-                    }
+                    TextButton(onClick = { showTracks = false }) { Text("Close") }
                 }
             )
         }
     }
 }
-
-/* ---------------- PLUGINS SCREEN ---------------- */
 
 @Composable
 fun PluginsScreen(
@@ -1336,321 +1115,53 @@ fun PluginsScreen(
     onRemoveRepository: (RepositoryInfo) -> Unit
 ) {
     var url by remember { mutableStateOf("") }
-
-    Column(
-        Modifier.fillMaxSize().padding(16.dp)
-    ) {
-        Text(
-            "Plugins & Repositories",
-            fontSize = 23.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        Text(
-            "Manage plugin repositories separately from Stremio add-ons.",
-            color = Color.LightGray
-        )
-
-        Spacer(Modifier.height(14.dp))
-
-        OutlinedTextField(
-            value = url,
-            onValueChange = { url = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Repository JSON URL") },
-            placeholder = { Text("https://example.com/repository.json") },
-            singleLine = true
-        )
-
-        Button(
-            onClick = { onAddRepository(url.trim()) },
-            enabled = url.isNotBlank() && !loading,
-            modifier = Modifier.fillMaxWidth()
-        ) {
+    Column(Modifier.fillMaxSize().padding(16.dp)) {
+        Text("Plugins & Repositories", fontSize = 23.sp, fontWeight = FontWeight.Bold)
+        Text("Manage plugin repositories separately from add-ons.", color = Color.LightGray)
+        OutlinedTextField(url, { url = it }, Modifier.fillMaxWidth(),
+            label = { Text("Repository JSON URL") }, singleLine = true)
+        Button(onClick = { onAddRepository(url.trim()) },
+            enabled = url.isNotBlank() && !loading, Modifier.fillMaxWidth()) {
             Text("Add repository")
         }
-
+        if (loading) CircularProgressIndicator()
         Text(message, color = RED)
-
-        Spacer(Modifier.height(14.dp))
-
-        Text(
-            "Repositories (${repositories.size})",
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        LazyColumn(
-            modifier = Modifier.weight(1f, fill = false)
-        ) {
+        LazyColumn(Modifier.weight(1f)) {
+            item { Text("Repositories (${repositories.size})", fontWeight = FontWeight.Bold) }
             items(repositories) { repo ->
-                Row(
-                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(repo.name, fontWeight = FontWeight.Bold)
-                        Text(
-                            repo.url,
-                            fontSize = 10.sp,
-                            color = Color.LightGray
-                        )
-                    }
-
-                    TextButton(onClick = { onRemoveRepository(repo) }) {
-                        Text("Remove")
-                    }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(repo.name, Modifier.weight(1f))
+                    TextButton(onClick = { onRemoveRepository(repo) }) { Text("Remove") }
                 }
             }
-
-            item {
-                Text(
-                    "Installed Plugins (${plugins.size})",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-            }
-
+            item { Text("Installed Plugins (${plugins.size})", fontWeight = FontWeight.Bold) }
             items(plugins) { plugin ->
-                PluginCard(plugin, "Uninstall") {
-                    onRemovePlugin(plugin)
-                }
+                PluginCard(plugin, "Uninstall") { onRemovePlugin(plugin) }
             }
-
-            item {
-                Spacer(Modifier.height(14.dp))
-                Text(
-                    "Available Plugins",
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    "Add a repository to discover its plugins.",
-                    fontSize = 12.sp,
-                    color = Color.LightGray
-                )
-            }
-
+            item { Text("Available Plugins", fontWeight = FontWeight.Bold) }
             items(foundPlugins) { plugin ->
-                PluginCard(plugin, "Install") {
-                    onInstallPlugin(plugin)
-                }
+                PluginCard(plugin, "Install") { onInstallPlugin(plugin) }
             }
         }
     }
 }
 
 @Composable
-fun PluginCard(
-    plugin: PluginInfo,
-    actionLabel: String,
-    onAction: () -> Unit
-) {
-    Card(
-        Modifier.fillMaxWidth().padding(vertical = 5.dp),
-        colors = CardDefaults.cardColors(containerColor = CARD)
-    ) {
+fun PluginCard(plugin: PluginInfo, actionLabel: String, onAction: () -> Unit) {
+    Card(Modifier.fillMaxWidth().padding(vertical = 5.dp),
+        colors = CardDefaults.cardColors(containerColor = CARD)) {
         Column(Modifier.padding(12.dp)) {
-            Text(plugin.name, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+            Text(plugin.name, fontWeight = FontWeight.Bold)
             Text("Version ${plugin.version}")
-
-            if (plugin.description.isNotBlank()) {
-                Text(plugin.description, color = Color.LightGray)
-            }
-
-            TextButton(onClick = onAction) {
-                Text(actionLabel)
-            }
-        }
-    }
-}
-
-/* ---------------- CATALOGUE CARD ---------------- */
-
-@Composable
-fun CatalogCard(
-    item: CatalogItem,
-    onClick: () -> Unit
-) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .padding(bottom = 12.dp)
-            .background(Color(0xFF1D1D25), RoundedCornerShape(12.dp))
-            .clickable { onClick() }
-            .padding(10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        AsyncImage(
-            model = item.poster,
-            contentDescription = item.name,
-            modifier = Modifier.width(86.dp).height(120.dp)
-        )
-
-        Spacer(Modifier.width(14.dp))
-
-        Column(Modifier.weight(1f)) {
-            Text(item.name, fontSize = 16.sp, fontWeight = FontWeight.Bold)
-            Text(item.year, color = Color.LightGray)
-            Text(
-                if (item.type == "series") "Series" else "Movie",
-                color = RED,
-                fontSize = 12.sp
-            )
-
-            if (item.rating.isNotBlank()) {
-                Text("★ ${item.rating}", color = Color(0xFFFFC857))
-            }
-        }
-
-        Icon(
-            Icons.Default.ChevronRight,
-            contentDescription = "Open",
-            tint = Color.LightGray
-        )
-    }
-}
-
-/* ---------------- DETAILS SCREEN ---------------- */
-
-@Composable
-fun DetailScreen(
-    item: CatalogItem,
-    saved: Boolean,
-    onBack: () -> Unit,
-    onSave: () -> Unit,
-    onPlay: (CatalogItem) -> Unit,
-    onEpisode: (Episode, CatalogItem) -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Column(
-        modifier.fillMaxSize().padding(16.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.Default.ArrowBack, contentDescription = "Back")
-            }
-
-            Text("Title details", fontWeight = FontWeight.Bold)
-        }
-
-        LazyColumn {
-            item {
-                AsyncImage(
-                    model = item.poster,
-                    contentDescription = item.name,
-                    modifier = Modifier.fillMaxWidth().height(300.dp)
-                )
-
-                Spacer(Modifier.height(16.dp))
-
-                Text(
-                    item.name,
-                    fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Text(
-                    "${item.year} • ${item.type}",
-                    color = Color.LightGray
-                )
-
-                if (item.rating.isNotBlank()) {
-                    Text("★ ${item.rating}", color = Color(0xFFFFC857))
-                }
-
-                Button(
-                    onClick = { onPlay(item) },
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Icon(Icons.Default.PlayArrow, contentDescription = null)
-                    Text("Find streams")
-                }
-
-                OutlinedButton(
-                    onClick = onSave,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    Text(
-                        if (saved) "Remove from My List"
-                        else "Add to My List"
-                    )
-                }
-
-                Spacer(Modifier.height(16.dp))
-
-                Text(
-                    "Overview",
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Text(
-                    item.description.ifBlank { "No description available." },
-                    color = Color.LightGray
-                )
-
-                if (item.genres.isNotEmpty()) {
-                    Spacer(Modifier.height(14.dp))
-                    Text("Genres", fontWeight = FontWeight.Bold)
-                    Text(item.genres.joinToString(" • "))
-                }
-
-                if (item.type == "series") {
-                    Spacer(Modifier.height(20.dp))
-                    Text(
-                        "Episodes (${item.episodes.size})",
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-            }
-
-            if (item.type == "series") {
-                items(item.episodes) { episode ->
-                    Card(
-                        Modifier.fillMaxWidth().padding(vertical = 5.dp),
-                        colors = CardDefaults.cardColors(containerColor = CARD)
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    "Season ${episode.season} • Episode ${episode.number}",
-                                    color = RED,
-                                    fontSize = 12.sp
-                                )
-                                Text(episode.title, fontWeight = FontWeight.Bold)
-                            }
-
-                            IconButton(
-                                onClick = { onEpisode(episode, item) }
-                            ) {
-                                Icon(
-                                    Icons.Default.PlayArrow,
-                                    contentDescription = "Play episode"
-                                )
-                            }
-                        }
-                    }
-                }
-            }
+            Text(plugin.description, color = Color.LightGray)
+            TextButton(onClick = onAction) { Text(actionLabel) }
         }
     }
 }
 
 @Composable
 fun EmptyMessage(message: String) {
-    Box(
-        Modifier.fillMaxSize().padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            message,
-            color = Color.LightGray,
-            fontSize = 16.sp
-        )
+    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Text(message, color = Color.LightGray, fontSize = 16.sp)
     }
 }
