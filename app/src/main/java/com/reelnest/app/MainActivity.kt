@@ -1279,12 +1279,12 @@ private fun HomePage(
             modifier = Modifier.fillMaxWidth()
         ) {
             val destinations = listOf(
-                "Home" to Icons.Default.Home,
-                "Search" to Icons.Default.Search,
-                "My List" to Icons.Default.Bookmark,
-                "Add-ons" to Icons.Default.Extension
-            )
-
+    "Home" to Icons.Default.Home,
+    "Search" to Icons.Default.Search,
+    "My List" to Icons.Default.Bookmark,
+    "Add-ons" to Icons.Default.Extension,
+    "Plugins" to Icons.Default.Settings
+)
             destinations.forEach { (name, icon) ->
                 NavigationBarItem(
                     selected = false,
