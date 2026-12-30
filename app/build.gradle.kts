@@ -14,8 +14,8 @@ android {
         applicationId = "com.reelnest.app"
         minSdk = 23
         targetSdk = 35
-        versionCode = 15
-        versionName = "1.8.0"
+        versionCode = 16
+        versionName = "1.8.1"
 
         buildConfigField("String", "TMDB_API_KEY", "\"$tmdbApiKey\"")
     }
