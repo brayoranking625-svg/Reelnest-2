@@ -1,4 +1,3 @@
-
 package com.reelnest.app
 
 import android.content.Context
@@ -14,6 +13,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -28,6 +28,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.*
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
@@ -43,12 +44,11 @@ import java.util.concurrent.ConcurrentHashMap
 private const val TMDB_BASE = "https://api.themoviedb.org/3"
 private const val IMAGE_BASE = "https://image.tmdb.org/t/p/w500"
 private const val BACKDROP_BASE = "https://image.tmdb.org/t/p/w780"
+private const val CACHE_DURATION = 5 * 60 * 1000L
 
 private val RN_RED = Color(0xFFE50935)
 private val RN_DARK = Color(0xFF101014)
 private val RN_CARD = Color(0xFF24242D)
-
-private const val CACHE_DURATION = 5 * 60 * 1000L
 
 data class CatalogItem(
     val id: String,
@@ -93,466 +93,355 @@ data class EpisodeInfo(
     val rating: String
 )
 
-private data class CachedResponse(
-    val content: String,
-    val timestamp: Long
+data class NextPlayback(
+    val item: CatalogItem,
+    val stream: StreamInfo,
+    val season: Int = 1,
+    val episode: Int = 1
 )
 
 private object ReelNestCache {
-    private val entries = ConcurrentHashMap<String, CachedResponse>()
+    private data class Entry(
+        val value: JSONObject,
+        val savedAt: Long
+    )
 
-    fun get(address: String): JSONObject? {
-        val entry = entries[address] ?: return null
+    private val values = ConcurrentHashMap<String, Entry>()
 
-        if (System.currentTimeMillis() - entry.timestamp > CACHE_DURATION) {
-            entries.remove(address)
+    fun get(key: String): JSONObject? {
+        val entry = values[key] ?: return null
+        if (System.currentTimeMillis() - entry.savedAt > CACHE_DURATION) {
+            values.remove(key)
             return null
         }
-
-        return runCatching { JSONObject(entry.content) }.getOrNull()
+        return JSONObject(entry.value.toString())
     }
 
-    fun put(address: String, json: JSONObject) {
-        entries[address] = CachedResponse(
-            json.toString(),
-            System.currentTimeMillis()
-        )
+    fun put(key: String, value: JSONObject) {
+        values[key] = Entry(JSONObject(value.toString()), System.currentTimeMillis())
     }
 }
-
-private fun encodeText(value: String): String =
-    URLEncoder.encode(value, "UTF-8")
 
 private fun preferences(context: Context) =
     context.getSharedPreferences("reelnest_data", Context.MODE_PRIVATE)
 
-private suspend fun requestJson(
-    address: String,
-    useCache: Boolean = true
-): JSONObject = withContext(Dispatchers.IO) {
+private fun encodeText(value: String): String =
+    URLEncoder.encode(value, "UTF-8")
 
-    if (useCache) {
-        ReelNestCache.get(address)?.let { return@withContext it }
-    }
-
-    val connection = URL(address).openConnection() as HttpURLConnection
-
-    try {
-        connection.connectTimeout = 10000
-        connection.readTimeout = 15000
-        connection.requestMethod = "GET"
-        connection.setRequestProperty("User-Agent", "ReelNest Android")
-        connection.setRequestProperty("Accept", "application/json")
-
-        val status = connection.responseCode
-
-        if (status !in 200..299) {
-            throw Exception("Server returned HTTP $status")
-        }
-
-        val content = connection.inputStream.bufferedReader().use {
-            it.readText()
-        }
-
-        val result = JSONObject(content)
-
-        if (useCache) {
-            ReelNestCache.put(address, result)
-        }
-
-        result
-    } finally {
-        connection.disconnect()
-    }
-}
-
-private fun tmdbAddress(
-    path: String,
-    extra: String = ""
-): String {
+private fun tmdbAddress(path: String, extra: String = ""): String {
     val key = BuildConfig.TMDB_API_KEY.trim()
-
     if (key.isBlank()) {
-        throw Exception(
-            "TMDB API key is missing. Check the GitHub Actions secret TMDB_API_KEY."
-        )
+        throw Exception("TMDB API key is missing. Check your GitHub Actions secret.")
     }
-
     return "$TMDB_BASE$path?api_key=$key&language=en-US$extra"
 }
 
-private fun parseItem(
-    json: JSONObject,
-    type: String
-): CatalogItem {
-    val id = json.optInt("id").toString()
+private suspend fun requestJson(address: String, useCache: Boolean = true): JSONObject =
+    withContext(Dispatchers.IO) {
+        if (useCache) ReelNestCache.get(address)?.let { return@withContext it }
 
-    val title = json.optString(
-        if (type == "movie") "title" else "name",
-        "Untitled"
-    )
+        val connection = URL(address).openConnection() as HttpURLConnection
+        connection.connectTimeout = 12000
+        connection.readTimeout = 18000
+        connection.setRequestProperty("User-Agent", "ReelNest Android")
 
-    val date = json.optString(
-        if (type == "movie") "release_date" else "first_air_date"
-    )
+        try {
+            val code = connection.responseCode
+            if (code !in 200..299) throw Exception("Server returned HTTP $code")
 
-    val posterPath = json.optString("poster_path")
-    val backdropPath = json.optString("backdrop_path")
+            val result = JSONObject(
+                connection.inputStream.bufferedReader().use { it.readText() }
+            )
+            if (useCache) ReelNestCache.put(address, result)
+            result
+        } finally {
+            connection.disconnect()
+        }
+    }
 
-    val genreNames = mutableListOf<String>()
+private fun parseItem(json: JSONObject, type: String): CatalogItem {
+    val poster = json.optString("poster_path")
+    val backdrop = json.optString("backdrop_path")
+    val date = json.optString(if (type == "movie") "release_date" else "first_air_date")
+    val genres = mutableListOf<String>()
     val genreArray = json.optJSONArray("genres") ?: JSONArray()
 
     for (i in 0 until genreArray.length()) {
-        val genre = genreArray.optJSONObject(i)
-            ?.optString("name")
-            .orEmpty()
-
-        if (genre.isNotBlank()) {
-            genreNames.add(genre)
-        }
+        genreArray.optJSONObject(i)?.optString("name")
+            ?.takeIf { it.isNotBlank() }?.let { genres.add(it) }
     }
 
     val score = json.optDouble("vote_average", 0.0)
 
     return CatalogItem(
-        id = id,
+        id = json.optInt("id").toString(),
         type = type,
-        name = title,
+        name = json.optString(if (type == "movie") "title" else "name", "Untitled"),
         year = date.take(4),
-        poster = if (
-            posterPath.isBlank() || posterPath == "null"
-        ) "" else IMAGE_BASE + posterPath,
-        backdrop = if (
-            backdropPath.isBlank() || backdropPath == "null"
-        ) "" else BACKDROP_BASE + backdropPath,
+        poster = if (poster.isBlank() || poster == "null") "" else IMAGE_BASE + poster,
+        backdrop = if (backdrop.isBlank() || backdrop == "null") "" else BACKDROP_BASE + backdrop,
         overview = json.optString("overview"),
-        rating = if (score > 0) {
-            String.format("%.1f", score)
-        } else "",
-        genres = genreNames,
+        rating = if (score > 0) String.format("%.1f", score) else "",
+        genres = genres,
         imdbId = json.optString("imdb_id")
     )
 }
 
-private suspend fun loadCatalog(
-    path: String,
-    type: String
-): List<CatalogItem> {
-    val results = requestJson(
-        tmdbAddress(path)
-    ).optJSONArray("results") ?: JSONArray()
-
-    return (0 until results.length()).mapNotNull { index ->
-        results.optJSONObject(index)?.let {
-            parseItem(it, type)
-        }
+private suspend fun loadCatalog(path: String, type: String): List<CatalogItem> {
+    val array = requestJson(tmdbAddress(path)).optJSONArray("results") ?: JSONArray()
+    return (0 until array.length()).mapNotNull { i ->
+        array.optJSONObject(i)?.let { parseItem(it, type) }
     }
 }
 
 private suspend fun loadTrending(): List<CatalogItem> {
-    val results = requestJson(
-        tmdbAddress("/trending/all/week")
-    ).optJSONArray("results") ?: JSONArray()
+    val array = requestJson(tmdbAddress("/trending/all/week"))
+        .optJSONArray("results") ?: JSONArray()
 
-    return (0 until results.length()).mapNotNull { index ->
-        val item = results.optJSONObject(index)
-            ?: return@mapNotNull null
-
-        when (item.optString("media_type")) {
-            "movie" -> parseItem(item, "movie")
-            "tv" -> parseItem(item, "series")
+    return (0 until array.length()).mapNotNull { i ->
+        val obj = array.optJSONObject(i) ?: return@mapNotNull null
+        when (obj.optString("media_type")) {
+            "movie" -> parseItem(obj, "movie")
+            "tv" -> parseItem(obj, "series")
             else -> null
         }
     }
 }
 
-private suspend fun searchCatalog(
-    query: String,
-    year: String
-): List<CatalogItem> {
+private suspend fun searchCatalog(query: String, year: String): List<CatalogItem> {
     if (query.isBlank()) return emptyList()
 
-    val results = requestJson(
-        tmdbAddress(
-            "/search/multi",
-            "&query=${encodeText(query)}"
-        )
+    val array = requestJson(
+        tmdbAddress("/search/multi", "&query=${encodeText(query)}")
     ).optJSONArray("results") ?: JSONArray()
 
-    return (0 until results.length()).mapNotNull { index ->
-        val item = results.optJSONObject(index)
-            ?: return@mapNotNull null
-
-        when (item.optString("media_type")) {
-            "movie" -> parseItem(item, "movie")
-            "tv" -> parseItem(item, "series")
+    return (0 until array.length()).mapNotNull { i ->
+        val obj = array.optJSONObject(i) ?: return@mapNotNull null
+        when (obj.optString("media_type")) {
+            "movie" -> parseItem(obj, "movie")
+            "tv" -> parseItem(obj, "series")
             else -> null
         }
-    }.filter {
-        year.isBlank() || it.year == year
-    }
+    }.filter { year.isBlank() || it.year == year }
 }
 
-private suspend fun loadDetails(
-    item: CatalogItem
-): CatalogItem {
+private suspend fun loadDetails(item: CatalogItem): CatalogItem {
     val category = if (item.type == "series") "tv" else "movie"
-
     val json = requestJson(
-        tmdbAddress(
-            "/$category/${item.id}",
-            "&append_to_response=credits,videos"
-        )
+        tmdbAddress("/$category/${item.id}", "&append_to_response=credits,videos")
     )
 
     val parsed = parseItem(json, item.type)
-
-    val castList = mutableListOf<Pair<String, String>>()
-
-    val castArray = json.optJSONObject("credits")
-        ?.optJSONArray("cast") ?: JSONArray()
+    val cast = mutableListOf<Pair<String, String>>()
+    val castArray = json.optJSONObject("credits")?.optJSONArray("cast") ?: JSONArray()
 
     for (i in 0 until minOf(castArray.length(), 12)) {
         val person = castArray.optJSONObject(i) ?: continue
-
-        castList.add(
-            person.optString("name") to
-                person.optString("character")
-        )
+        cast.add(person.optString("name") to person.optString("character"))
     }
 
-    val videos = json.optJSONObject("videos")
-        ?.optJSONArray("results") ?: JSONArray()
-
-    var trailerUrl = ""
+    val videos = json.optJSONObject("videos")?.optJSONArray("results") ?: JSONArray()
+    var trailer = ""
 
     for (i in 0 until videos.length()) {
         val video = videos.optJSONObject(i) ?: continue
-
-        if (
-            video.optString("site") == "YouTube" &&
+        if (video.optString("site") == "YouTube" &&
             video.optString("type") == "Trailer"
         ) {
-            trailerUrl =
-                "https://www.youtube.com/watch?v=${video.optString("key")}"
+            trailer = "https://www.youtube.com/watch?v=${video.optString("key")}"
             break
         }
     }
 
-    val imdb = if (category == "movie") {
+    val imdb = if (item.type == "movie") {
         json.optString("imdb_id")
     } else {
         try {
-            requestJson(
-                tmdbAddress("/tv/${item.id}/external_ids")
-            ).optString("imdb_id")
+            requestJson(tmdbAddress("/tv/${item.id}/external_ids"))
+                .optString("imdb_id")
         } catch (_: Exception) {
             ""
         }
     }
 
-    return parsed.copy(
-        cast = castList,
-        trailer = trailerUrl,
-        imdbId = imdb
-    )
+    return parsed.copy(cast = cast, trailer = trailer, imdbId = imdb)
 }
 
-private suspend fun loadSeasons(
-    item: CatalogItem
-): List<SeasonInfo> {
+private suspend fun loadSeasons(item: CatalogItem): List<SeasonInfo> {
     if (item.type != "series") return emptyList()
 
-    val json = requestJson(
-        tmdbAddress("/tv/${item.id}")
-    )
+    val array = requestJson(tmdbAddress("/tv/${item.id}"))
+        .optJSONArray("seasons") ?: JSONArray()
 
-    val seasons = json.optJSONArray("seasons") ?: JSONArray()
-
-    return (0 until seasons.length()).mapNotNull { index ->
-        val season = seasons.optJSONObject(index)
-            ?: return@mapNotNull null
-
+    return (0 until array.length()).mapNotNull { i ->
+        val season = array.optJSONObject(i) ?: return@mapNotNull null
         val number = season.optInt("season_number", -1)
-
-        if (number < 0) {
-            null
-        } else {
-            SeasonInfo(
-                number,
-                season.optString("name", "Season $number"),
-                season.optInt("episode_count", 0)
-            )
-        }
-    }.filter { it.number > 0 }
+        if (number <= 0) null else SeasonInfo(
+            number,
+            season.optString("name", "Season $number"),
+            season.optInt("episode_count")
+        )
+    }
 }
 
 private suspend fun loadEpisodes(
     item: CatalogItem,
     seasonNumber: Int
 ): List<EpisodeInfo> {
-    val json = requestJson(
+    val array = requestJson(
         tmdbAddress("/tv/${item.id}/season/$seasonNumber")
-    )
+    ).optJSONArray("episodes") ?: JSONArray()
 
-    val episodes = json.optJSONArray("episodes") ?: JSONArray()
-
-    return (0 until episodes.length()).mapNotNull { index ->
-        val episode = episodes.optJSONObject(index)
-            ?: return@mapNotNull null
-
-        val stillPath = episode.optString("still_path")
+    return (0 until array.length()).mapNotNull { i ->
+        val episode = array.optJSONObject(i) ?: return@mapNotNull null
+        val still = episode.optString("still_path")
         val rating = episode.optDouble("vote_average", 0.0)
 
         EpisodeInfo(
             episode.optInt("episode_number"),
-            episode.optString("name", "Episode ${index + 1}"),
+            episode.optString("name", "Episode ${i + 1}"),
             episode.optString("overview"),
-            if (
-                stillPath.isBlank() || stillPath == "null"
-            ) "" else IMAGE_BASE + stillPath,
+            if (still.isBlank() || still == "null") "" else IMAGE_BASE + still,
             if (rating > 0) String.format("%.1f", rating) else ""
         )
     }
 }
 
-private suspend fun loadRecommendations(
-    item: CatalogItem
-): List<CatalogItem> {
+private suspend fun loadRecommendations(item: CatalogItem): List<CatalogItem> {
     val category = if (item.type == "series") "tv" else "movie"
-
-    val results = requestJson(
+    val array = requestJson(
         tmdbAddress("/$category/${item.id}/recommendations")
     ).optJSONArray("results") ?: JSONArray()
 
-    return (0 until results.length()).mapNotNull { index ->
-        results.optJSONObject(index)?.let {
-            parseItem(it, item.type)
-        }
-    }
-}
-
-private fun saveCatalogList(
+    return (0 until array.length()).mapNotNull { i ->
+        array.optJSONObject(i)?.let { parseItem(it, item.type) }
+    }.filter { it.id != item.id }
+}private fun saveCatalogList(
     context: Context,
     key: String,
-    list: List<CatalogItem>
+    items: List<CatalogItem>
 ) {
     val array = JSONArray()
 
-    list.forEach { item ->
-        array.put(JSONObject().apply {
-            put("id", item.id)
-            put("type", item.type)
-            put("name", item.name)
-            put("year", item.year)
-            put("poster", item.poster)
-            put("backdrop", item.backdrop)
-            put("overview", item.overview)
-            put("rating", item.rating)
-            put("imdbId", item.imdbId)
-        })
+    items.forEach { item ->
+        val obj = JSONObject()
+        obj.put("id", item.id)
+        obj.put("type", item.type)
+        obj.put("name", item.name)
+        obj.put("year", item.year)
+        obj.put("poster", item.poster)
+        obj.put("backdrop", item.backdrop)
+        obj.put("overview", item.overview)
+        obj.put("rating", item.rating)
+        obj.put("trailer", item.trailer)
+        obj.put("imdbId", item.imdbId)
+        array.put(obj)
     }
 
-    preferences(context).edit()
-        .putString(key, array.toString())
-        .apply()
+    preferences(context).edit().putString(key, array.toString()).apply()
 }
 
 private fun readCatalogList(
     context: Context,
     key: String
 ): List<CatalogItem> {
-    val array = JSONArray(
-        preferences(context).getString(key, "[]") ?: "[]"
-    )
+    val raw = preferences(context).getString(key, null) ?: return emptyList()
 
-    return (0 until array.length()).mapNotNull { index ->
-        val obj = array.optJSONObject(index)
-            ?: return@mapNotNull null
+    return try {
+        val array = JSONArray(raw)
+        (0 until array.length()).mapNotNull { index ->
+            val obj = array.optJSONObject(index) ?: return@mapNotNull null
 
-        CatalogItem(
-            id = obj.optString("id"),
-            type = obj.optString("type", "movie"),
-            name = obj.optString("name"),
-            year = obj.optString("year"),
-            poster = obj.optString("poster"),
-            backdrop = obj.optString("backdrop"),
-            overview = obj.optString("overview"),
-            rating = obj.optString("rating"),
-            imdbId = obj.optString("imdbId")
-        )
+            CatalogItem(
+                id = obj.optString("id"),
+                type = obj.optString("type"),
+                name = obj.optString("name"),
+                year = obj.optString("year"),
+                poster = obj.optString("poster"),
+                backdrop = obj.optString("backdrop"),
+                overview = obj.optString("overview"),
+                rating = obj.optString("rating"),
+                trailer = obj.optString("trailer"),
+                imdbId = obj.optString("imdbId")
+            )
+        }
+    } catch (_: Exception) {
+        emptyList()
     }
 }
 
-private fun saveAddons(
-    context: Context,
-    addons: List<AddonInfo>
-) {
+private fun saveAddons(context: Context, addons: List<AddonInfo>) {
     val array = JSONArray()
 
     addons.forEach { addon ->
-        array.put(JSONObject().apply {
-            put("id", addon.id)
-            put("name", addon.name)
-            put("version", addon.version)
-            put("description", addon.description)
-            put("url", addon.url)
-        })
+        val obj = JSONObject()
+        obj.put("id", addon.id)
+        obj.put("name", addon.name)
+        obj.put("version", addon.version)
+        obj.put("description", addon.description)
+        obj.put("url", addon.url)
+        array.put(obj)
     }
 
-    preferences(context).edit()
-        .putString("installed_addons", array.toString())
-        .apply()
+    preferences(context).edit().putString("installed_addons", array.toString()).apply()
 }
 
-private fun loadAddons(
-    context: Context
-): List<AddonInfo> {
-    val array = JSONArray(
-        preferences(context).getString(
-            "installed_addons",
-            "[]"
-        ) ?: "[]"
-    )
+private fun loadAddons(context: Context): List<AddonInfo> {
+    val raw = preferences(context).getString("installed_addons", null)
+        ?: return emptyList()
 
-    return (0 until array.length()).mapNotNull { index ->
-        val obj = array.optJSONObject(index)
-            ?: return@mapNotNull null
+    return try {
+        val array = JSONArray(raw)
+        (0 until array.length()).mapNotNull { index ->
+            val obj = array.optJSONObject(index) ?: return@mapNotNull null
 
-        AddonInfo(
-            id = obj.optString("id"),
-            name = obj.optString("name"),
-            version = obj.optString("version"),
-            description = obj.optString("description"),
-            url = obj.optString("url")
-        )
+            AddonInfo(
+                id = obj.optString("id"),
+                name = obj.optString("name"),
+                version = obj.optString("version"),
+                description = obj.optString("description"),
+                url = obj.optString("url")
+            )
+        }
+    } catch (_: Exception) {
+        emptyList()
     }
 }
 
 private suspend fun installAddon(
-    input: String
-): AddonInfo {
-    val base = input.trim().trimEnd('/')
-
-    if (
-        !base.startsWith("https://") &&
-        !base.startsWith("http://")
-    ) {
-        throw Exception("Enter a valid add-on URL.")
+    context: Context,
+    manifestUrl: String
+): AddonInfo = withContext(Dispatchers.IO) {
+    val cleanUrl = manifestUrl.trim().removeSuffix("/")
+    require(cleanUrl.startsWith("https://") || cleanUrl.startsWith("http://")) {
+        "Enter a valid add-on manifest URL."
     }
 
-    val manifest = requestJson(
-        "$base/manifest.json",
-        useCache = false
+    val manifest = requestJson(cleanUrl, useCache = false)
+
+    val addonId = manifest.optString("id").ifBlank {
+        throw Exception("This manifest has no add-on ID.")
+    }
+
+    val addonName = manifest.optString("name").ifBlank {
+        "Unnamed add-on"
+    }
+
+    val addonVersion = manifest.optString("version", "Unknown")
+    val description = manifest.optString("description", "")
+
+    val addon = AddonInfo(
+        id = addonId,
+        name = addonName,
+        version = addonVersion,
+        description = description,
+        url = cleanUrl
     )
 
-    return AddonInfo(
-        id = manifest.optString("id", base),
-        name = manifest.optString("name", "Unnamed add-on"),
-        version = manifest.optString("version", "Unknown"),
-        description = manifest.optString("description", ""),
-        url = base
-    )
+    val existing = loadAddons(context).filterNot { it.id == addon.id }
+    saveAddons(context, existing + addon)
+
+    addon
 }
 
 private suspend fun findStreams(
@@ -562,62 +451,78 @@ private suspend fun findStreams(
     episodeNumber: Int = 1
 ): List<StreamInfo> = withContext(Dispatchers.IO) {
 
-    val externalId = item.imdbId.ifBlank { item.id }
-    val kind = if (item.type == "series") "series" else "movie"
+    val detailedItem = if (item.imdbId.isBlank()) {
+        try {
+            loadDetails(item)
+        } catch (_: Exception) {
+            item
+        }
+    } else {
+        item
+    }
 
-    val found = mutableListOf<StreamInfo>()
+    val imdbId = detailedItem.imdbId
+    if (imdbId.isBlank()) return@withContext emptyList()
+
+    val streamPath = if (item.type == "series") {
+        "/stream/series/${encodeText("$imdbId:$seasonNumber:$episodeNumber")}.json"
+    } else {
+        "/stream/movie/${encodeText(imdbId)}.json"
+    }
+
+    val results = mutableListOf<StreamInfo>()
 
     for (addon in addons) {
         try {
-            val streamId = if (kind == "movie") {
-                externalId
-            } else {
-                "$externalId:$seasonNumber:$episodeNumber"
-            }
+            val base = addon.url.trim().removeSuffix("/")
+            val response = requestJson(base + streamPath, useCache = false)
+            val streams = response.optJSONArray("streams") ?: JSONArray()
 
-            val response = requestJson(
-                "${addon.url}/stream/$kind/${encodeText(streamId)}.json",
-                useCache = false
-            )
+            for (index in 0 until streams.length()) {
+                val stream = streams.optJSONObject(index) ?: continue
+                val streamUrl = stream.optString("url")
 
-            val streams = response.optJSONArray("streams")
-                ?: JSONArray()
-
-            for (i in 0 until streams.length()) {
-                val stream = streams.optJSONObject(i) ?: continue
-                val link = stream.optString("url")
-
-                if (
-                    link.startsWith("https://") ||
-                    link.startsWith("http://")
+                if (streamUrl.startsWith("https://") ||
+                    streamUrl.startsWith("http://")
                 ) {
-                    found.add(
+                    results.add(
                         StreamInfo(
-                            addon.name,
-                            stream.optString(
-                                "title",
-                                stream.optString("name", "Stream")
-                            ),
-                            link
+                            addon = addon.name,
+                            title = stream.optString("title").ifBlank {
+                                stream.optString("name").ifBlank {
+                                    "Stream ${results.size + 1}"
+                                }
+                            },
+                            url = streamUrl
                         )
                     )
                 }
             }
         } catch (_: Exception) {
-            // Continue checking other installed add-ons.
+            // One unavailable add-on should not stop other add-ons.
         }
     }
 
-    found.distinctBy { it.url }
+    results.distinctBy { it.url }
 }
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
         window.statusBarColor = android.graphics.Color.rgb(16, 16, 20)
         window.navigationBarColor = android.graphics.Color.rgb(16, 16, 20)
+
         setContent {
-            ReelNestApp()
+            MaterialTheme(
+                colorScheme = darkColorScheme(
+                    primary = RN_RED,
+                    background = RN_DARK,
+                    surface = RN_CARD
+                )
+            ) {
+                ReelNestApp()
+            }
         }
     }
 }
@@ -625,84 +530,91 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun CinematicIntro(onFinished: () -> Unit) {
     var visible by remember { mutableStateOf(false) }
+    var glow by remember { mutableFloatStateOf(0.35f) }
+    val context = LocalContext.current
 
-    val scale by animateFloatAsState(
-        targetValue = if (visible) 1f else 0.45f,
-        animationSpec = spring(
-            dampingRatio = 0.55f,
-            stiffness = 90f
+    val infinite = rememberInfiniteTransition(label = "logoGlow")
+    val animatedGlow by infinite.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
         ),
-        label = "logoScale"
-    )
-
-    val glow by animateFloatAsState(
-        targetValue = if (visible) 1f else 0f,
-        animationSpec = tween(1400),
-        label = "logoGlow"
+        label = "glow"
     )
 
     LaunchedEffect(Unit) {
         visible = true
 
-        val tone = runCatching {
-            ToneGenerator(AudioManager.STREAM_MUSIC, 65)
-        }.getOrNull()
+        try {
+            val tone = ToneGenerator(AudioManager.STREAM_MUSIC, 65)
+            tone.startTone(ToneGenerator.TONE_PROP_ACK, 220)
+            delay(260)
+            tone.startTone(ToneGenerator.TONE_PROP_BEEP, 180)
+            delay(350)
+            tone.release()
+        } catch (_: Exception) {
+        }
 
-        tone?.startTone(ToneGenerator.TONE_PROP_ACK, 350)
-
-        delay(2200)
-
-        tone?.release()
+        delay(2100)
         onFinished()
     }
 
     Box(
-        Modifier.fillMaxSize()
-            .background(Color.Black),
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK),
         contentAlignment = Alignment.Center
     ) {
-        Box(
-            Modifier.size(190.dp)
-                .scale(scale)
-                .shadow(
-                    elevation = (35 * glow).dp,
-                    shape = RoundedCornerShape(35.dp),
-                    ambientColor = RN_RED,
-                    spotColor = RN_RED
-                )
-                .background(
-                    Color(0xFF16060B),
-                    RoundedCornerShape(35.dp)
-                ),
-            contentAlignment = Alignment.Center
-        ) {
-            Text(
-                "R",
-                color = RN_RED,
-                fontSize = 130.sp,
-                fontWeight = FontWeight.Black
+        AnimatedVisibility(
+            visible = visible,
+            enter = fadeIn(tween(800)) + scaleIn(
+                initialScale = 0.65f,
+                animationSpec = tween(900, easing = EaseOutBack)
             )
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text(
+                    text = "R",
+                    fontSize = 150.sp,
+                    fontWeight = FontWeight.Black,
+                    color = RN_RED.copy(alpha = animatedGlow),
+                    modifier = Modifier
+                        .blur(35.dp)
+                        .scale(1.15f)
+                )
+
+                Text(
+                    text = "R",
+                    fontSize = 132.sp,
+                    fontWeight = FontWeight.Black,
+                    color = Color.White,
+                    style = MaterialTheme.typography.displayLarge
+                )
+            }
         }
 
         Column(
-            Modifier.align(Alignment.BottomCenter)
-                .padding(bottom = 75.dp),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 80.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             Text(
                 "REELNEST",
                 color = Color.White,
                 fontSize = 24.sp,
-                fontWeight = FontWeight.ExtraBold,
-                letterSpacing = 5.sp
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 7.sp
             )
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(10.dp))
 
             Text(
                 "YOUR WORLD OF ENTERTAINMENT",
                 color = Color.LightGray,
-                fontSize = 9.sp,
+                fontSize = 10.sp,
                 letterSpacing = 2.sp
             )
         }
@@ -710,52 +622,24 @@ private fun CinematicIntro(onFinished: () -> Unit) {
 }
 
 @Composable
-fun ReelNestApp() {
+private fun ReelNestApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var introFinished by remember {
-        mutableStateOf(false)
-    }
+    var introFinished by remember { mutableStateOf(false) }
+    var selected by remember { mutableStateOf("Home") }
 
-    var tab by remember {
-        mutableStateOf("Home")
-    }
-
-    var selected by remember {
-        mutableStateOf<CatalogItem?>(null)
-    }
-
-    var selectedStream by remember {
-        mutableStateOf<StreamInfo?>(null)
+    var addons by remember {
+        mutableStateOf(loadAddons(context))
     }
 
     var myList by remember {
         mutableStateOf(readCatalogList(context, "my_list"))
     }
 
-    var history by remember {
+    var watchHistory by remember {
         mutableStateOf(readCatalogList(context, "watch_history"))
     }
-
-    var addons by remember {
-        mutableStateOf(loadAddons(context))
-    }
-
-    var plugins by remember {
-        mutableStateOf(
-            preferences(context).getString("plugins", "") ?: ""
-        )
-    }
-
-    var repositories by remember {
-        mutableStateOf(
-            preferences(context).getString("repositories", "") ?: ""
-        )
-    }
-
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("") }
 
     var autoplayEnabled by remember {
         mutableStateOf(
@@ -763,465 +647,658 @@ fun ReelNestApp() {
         )
     }
 
-    fun toggleSaved(item: CatalogItem) {
-        myList = if (
-            myList.any {
-                it.id == item.id && it.type == item.type
-            }
-        ) {
-            myList.filterNot {
-                it.id == item.id && it.type == item.type
-            }
+    var playingItem by remember { mutableStateOf<CatalogItem?>(null) }
+    var selectedStream by remember { mutableStateOf<StreamInfo?>(null) }
+    var playingSeason by remember { mutableIntStateOf(1) }
+    var playingEpisode by remember { mutableIntStateOf(1) }
+    var nextPlayback by remember { mutableStateOf<NextPlayback?>(null) }
+
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var detailItem by remember { mutableStateOf<CatalogItem?>(null) }
+
+    fun updateHistory(item: CatalogItem) {
+        watchHistory = (listOf(item) + watchHistory.filterNot {
+            it.id == item.id && it.type == item.type
+        }).take(50)
+
+        saveCatalogList(context, "watch_history", watchHistory)
+    }
+
+    fun toggleList(item: CatalogItem) {
+        myList = if (myList.any { it.id == item.id && it.type == item.type }) {
+            myList.filterNot { it.id == item.id && it.type == item.type }
         } else {
-            listOf(item) + myList
+            myList + item
         }
 
         saveCatalogList(context, "my_list", myList)
     }
 
-    fun recordHistory(item: CatalogItem) {
-        history = listOf(item) + history.filterNot {
-            it.id == item.id && it.type == item.type
-        }
+    fun startPlayback(
+        item: CatalogItem,
+        season: Int = 1,
+        episode: Int = 1
+    ) {
+        if (busy) return
 
-        saveCatalogList(context, "watch_history", history)
+        scope.launch {
+            busy = true
+            status = "Finding playable streams…"
+            nextPlayback = null
+
+            try {
+                val detailed = loadDetails(item)
+                val streams = findStreams(
+                    addons,
+                    detailed,
+                    season,
+                    episode
+                )
+
+                if (streams.isEmpty()) {
+                    status = "No playable stream found. Check your installed add-ons."
+                } else {
+                    playingItem = detailed
+                    selectedStream = streams.first()
+                    playingSeason = season
+                    playingEpisode = episode
+                    updateHistory(detailed)
+                    selected = "Player"
+                    status = ""
+                }
+            } catch (error: Exception) {
+                status = error.message ?: "Could not find a playable stream."
+            } finally {
+                busy = false
+            }
+        }
     }
 
-    MaterialTheme(
-        colorScheme = darkColorScheme(
-            primary = RN_RED,
-            background = RN_DARK,
-            surface = RN_CARD
-        )
-    ) {
-        Surface(
-            Modifier.fillMaxSize(),
-            color = RN_DARK
-        ) {
-            if (!introFinished) {
-                CinematicIntro {
-                    introFinished = true
+    suspend fun findNextPlayback(
+        item: CatalogItem,
+        season: Int,
+        episode: Int
+    ): NextPlayback? {
+        if (item.type == "series") {
+            val seasons = loadSeasons(item).sortedBy { it.number }
+
+            val currentSeasonIndex = seasons.indexOfFirst {
+                it.number == season
+            }
+
+            if (currentSeasonIndex >= 0) {
+                val currentEpisodes = loadEpisodes(item, season)
+                val nextEpisode = currentEpisodes.firstOrNull {
+                    it.number > episode
                 }
-            } else {
-                when {
-                    selectedStream != null -> PlayerPage(
-                        stream = selectedStream!!,
-                        onBack = {
-                            selectedStream = null
-                        }
+
+                if (nextEpisode != null) {
+                    val streams = findStreams(
+                        addons,
+                        item,
+                        season,
+                        nextEpisode.number
                     )
 
-                    selected != null -> DetailPage(
-                        item = selected!!,
-                        saved = myList.any {
-                            it.id == selected!!.id &&
-                                it.type == selected!!.type
-                        },
-                        busy = busy,
-                        status = status,
-                        onBack = {
-                            selected = null
-                            status = ""
-                        },
-                        onSave = {
-                            toggleSaved(selected!!)
-                        },
-                        onTrailer = { url ->
-                            runCatching {
-                                context.startActivity(
-                                    Intent(
-                                        Intent.ACTION_VIEW,
-                                        Uri.parse(url)
-                                    )
-                                )
-                            }
-                        },
-                        onPlay = {
-                            val item = selected!!
+                    if (streams.isNotEmpty()) {
+                        return NextPlayback(
+                            item,
+                            streams.first(),
+                            season,
+                            nextEpisode.number
+                        )
+                    }
+                }
 
-                            recordHistory(item)
+                for (index in currentSeasonIndex + 1 until seasons.size) {
+                    val nextSeason = seasons[index]
+                    val episodes = loadEpisodes(item, nextSeason.number)
 
-                            scope.launch {
-                                busy = true
-                                status = "Searching installed add-ons..."
+                    for (candidate in episodes) {
+                        val streams = findStreams(
+                            addons,
+                            item,
+                            nextSeason.number,
+                            candidate.number
+                        )
 
-                                try {
-                                    val streams = findStreams(
-                                        addons,
-                                        item
-                                    )
-
-                                    if (streams.isNotEmpty()) {
-                                        selectedStream = streams.first()
-                                    } else {
-                                        status = "No streams found. Check your installed add-ons."
-                                    }
-                                } catch (error: Exception) {
-                                    status = error.message
-                                        ?: "Could not find streams."
-                                }
-
-                                busy = false
-                            }
-                        }
-                    )
-
-                    else -> Column(
-                        Modifier.fillMaxSize()
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth()
-                                .padding(
-                                    horizontal = 18.dp,
-                                    vertical = 14.dp
-                                ),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                "R",
-                                color = RN_RED,
-                                fontSize = 34.sp,
-                                fontWeight = FontWeight.Black
+                        if (streams.isNotEmpty()) {
+                            return NextPlayback(
+                                item,
+                                streams.first(),
+                                nextSeason.number,
+                                candidate.number
                             )
-
-                            Spacer(Modifier.width(8.dp))
-
-                            Text(
-                                "ReelNest",
-                                color = Color.White,
-                                fontSize = 23.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-
-                            Spacer(Modifier.weight(1f))
-
-                            IconButton(
-                                onClick = {
-                                    tab = "Settings"
-                                }
-                            ) {
-                                Icon(
-                                    Icons.Default.Settings,
-                                    contentDescription = "Settings",
-                                    tint = Color.LightGray
-                                )
-                            }
-                        }
-
-                        Box(Modifier.weight(1f)) {
-                            when (tab) {
-                                "Home", "Discover" -> HomePage(
-                                    onSelect = {
-                                        selected = it
-                                    }
-                                )
-
-                                "Search" -> SearchPage(
-                                    onSelect = {
-                                        selected = it
-                                    }
-                                )
-
-                                "My List" -> LibraryPage(
-                                    saved = myList,
-                                    history = history,
-                                    onSelect = {
-                                        selected = it
-                                    },
-                                    onRemove = {
-                                        toggleSaved(it)
-                                    }
-                                )
-
-                                "Add-ons" -> AddonsPage(
-                                    addons = addons,
-                                    busy = busy,
-                                    status = status,
-                                    onInstall = { url ->
-                                        scope.launch {
-                                            busy = true
-                                            status = "Checking add-on manifest..."
-
-                                            try {
-                                                val addon = installAddon(url)
-
-                                                addons = addons.filterNot {
-                                                    it.id == addon.id
-                                                } + addon
-
-                                                saveAddons(context, addons)
-
-                                                status = "${addon.name} installed."
-                                            } catch (error: Exception) {
-                                                status = error.message
-                                                    ?: "Add-on installation failed."
-                                            }
-
-                                            busy = false
-                                        }
-                                    },
-                                    onRemove = { addon ->
-                                        addons = addons.filterNot {
-                                            it.id == addon.id
-                                        }
-
-                                        saveAddons(context, addons)
-                                        status = "Add-on removed."
-                                    }
-                                )
-
-                                "Plugins" -> SimpleLinksPage(
-                                    title = "Plugins & repositories",
-                                    firstLabel = "Plugin URLs (one per line)",
-                                    firstValue = plugins,
-                                    secondLabel = "Repository URLs (one per line)",
-                                    secondValue = repositories,
-                                    onSave = { first, second ->
-                                        plugins = first
-                                        repositories = second
-
-                                        preferences(context).edit()
-                                            .putString("plugins", first)
-                                            .putString("repositories", second)
-                                            .apply()
-                                    }
-                                )
-
-                                "Settings" -> SettingsPage(
-                                    autoplayEnabled = autoplayEnabled,
-                                    onAutoplayChange = {
-                                        autoplayEnabled = it
-
-                                        preferences(context).edit()
-                                            .putBoolean("autoplay_enabled", it)
-                                            .apply()
-                                    }
-                                )
-                            }
-                        }
-
-                        NavigationBar(
-                            containerColor = Color(0xFF17171D)
-                        ) {
-                            val tabs = listOf(
-                                "Home" to Icons.Default.Home,
-                                "Search" to Icons.Default.Search,
-                                "My List" to Icons.Default.Bookmarks,
-                                "Add-ons" to Icons.Default.Extension,
-                                "Plugins" to Icons.Default.Tune
-                            )
-
-                            tabs.forEach { pair ->
-                                NavigationBarItem(
-                                    selected = tab == pair.first,
-                                    onClick = {
-                                        tab = pair.first
-                                    },
-                                    icon = {
-                                        Icon(
-                                            pair.second,
-                                            contentDescription = pair.first
-                                        )
-                                    },
-                                    label = {
-                                        Text(
-                                            pair.first,
-                                            fontSize = 10.sp
-                                        )
-                                    },
-                                    colors = NavigationBarItemDefaults.colors(
-                                        selectedIconColor = RN_RED,
-                                        selectedTextColor = RN_RED,
-                                        indicatorColor = Color(0xFF34212A),
-                                        unselectedIconColor = Color.LightGray,
-                                        unselectedTextColor = Color.LightGray
-                                    )
-                                )
-                            }
                         }
                     }
                 }
             }
+        } else {
+            val recommendations = loadRecommendations(item)
+
+            for (candidate in recommendations.take(8)) {
+                val detailed = try {
+                    loadDetails(candidate)
+                } catch (_: Exception) {
+                    candidate
+                }
+
+                val streams = findStreams(addons, detailed)
+
+                if (streams.isNotEmpty()) {
+                    return NextPlayback(
+                        detailed,
+                        streams.first()
+                    )
+                }
+            }
+        }
+
+        return null
+    }
+
+    fun playNext() {
+        val next = nextPlayback ?: return
+
+        playingItem = next.item
+        selectedStream = next.stream
+        playingSeason = next.season
+        playingEpisode = next.episode
+
+        updateHistory(next.item)
+        nextPlayback = null
+        selected = "Player"
+    }
+
+    fun handlePlaybackEnded() {
+        val item = playingItem ?: return
+
+        if (busy) return
+
+        scope.launch {
+            busy = true
+            status = "Checking what plays next…"
+
+            try {
+                nextPlayback = findNextPlayback(
+                    item,
+                    playingSeason,
+                    playingEpisode
+                )
+
+                status = if (nextPlayback != null) {
+                    "Next playable title found."
+                } else {
+                    "No playable next title was found."
+                }
+            } catch (_: Exception) {
+                nextPlayback = null
+                status = "Couldn't find the next playable title."
+            } finally {
+                busy = false
+            }
         }
     }
-}
 
-@Composable
+    if (!introFinished) {
+        CinematicIntro {
+            introFinished = true
+        }
+        return
+    }
+
+    when (selected) {
+        "Player" -> {
+            val item = playingItem
+            val stream = selectedStream
+
+            if (item != null && stream != null) {
+                PlayerPage(
+                    item = item,
+                    stream = stream,
+                    season = playingSeason,
+                    episode = playingEpisode,
+                    nextPlayback = nextPlayback,
+                    autoplayEnabled = autoplayEnabled,
+                    busy = busy,
+                    onPlaybackEnded = { handlePlaybackEnded() },
+                    onPlayNext = { playNext() },
+                    onCancelNext = { nextPlayback = null },
+                    onAutoplayChange = {
+                        autoplayEnabled = it
+                        preferences(context).edit()
+                            .putBoolean("autoplay_enabled", it)
+                            .apply()
+                    },
+                    onBack = {
+                        selected = "Home"
+                        nextPlayback = null
+                    }
+                )
+            }
+        }
+
+        "Detail" -> {
+            detailItem?.let { item ->
+                DetailPage(
+                    item = item,
+                    isSaved = myList.any {
+                        it.id == item.id && it.type == item.type
+                    },
+                    onBack = { selected = "Home" },
+                    onToggleSaved = { toggleList(item) },
+                    onPlay = { season, episode ->
+                        startPlayback(item, season, episode)
+                    }
+                )
+            }
+        }
+
+        "My List" -> {
+            LibraryPage(
+                title = "My List",
+                items = myList,
+                onBack = { selected = "Home" },
+                onItemClick = {
+                    detailItem = it
+                    selected = "Detail"
+                },
+                onRemove = { toggleList(it) }
+            )
+        }
+
+        "History" -> {
+            LibraryPage(
+                title = "Watch History",
+                items = watchHistory,
+                onBack = { selected = "Home" },
+                onItemClick = {
+                    detailItem = it
+                    selected = "Detail"
+                },
+                onRemove = {
+                    watchHistory = watchHistory.filterNot { entry ->
+                        entry.id == it.id && entry.type == it.type
+                    }
+                    saveCatalogList(context, "watch_history", watchHistory)
+                }
+            )
+        }
+
+        "Add-ons" -> {
+            AddonsPage(
+                addons = addons,
+                busy = busy,
+                status = status,
+                onBack = { selected = "Home" },
+                onInstall = { url ->
+                    scope.launch {
+                        busy = true
+                        status = "Installing add-on…"
+
+                        try {
+                            val addon = installAddon(context, url)
+                            addons = loadAddons(context)
+                            status = "${addon.name} installed successfully."
+                        } catch (error: Exception) {
+                            status = error.message ?: "Add-on installation failed."
+                        } finally {
+                            busy = false
+                        }
+                    }
+                },
+                onRemove = { addon ->
+                    addons = addons.filterNot { it.id == addon.id }
+                    saveAddons(context, addons)
+                    status = "${addon.name} removed."
+                }
+            )
+        }
+
+        "Plugins" -> {
+            SimpleLinksPage(
+                title = "Plugins & Repositories",
+                subtitle = "Manage your entertainment sources through compatible add-ons.",
+                onBack = { selected = "Home" },
+                actionText = "Manage Add-ons",
+                onAction = { selected = "Add-ons" }
+            )
+        }
+
+        "Settings" -> {
+            SettingsPage(
+                autoplayEnabled = autoplayEnabled,
+                onAutoplayChange = {
+                    autoplayEnabled = it
+                    preferences(context).edit()
+                        .putBoolean("autoplay_enabled", it)
+                        .apply()
+                },
+                onBack = { selected = "Home" },
+                onHistory = { selected = "History" }
+            )
+        }
+
+        else -> {
+            HomePage(
+                onItemClick = {
+                    detailItem = it
+                    selected = "Detail"
+                },
+                onNavigate = { selected = it },
+                status = status
+            )
+        }
+    }
+}@Composable
 private fun HomePage(
-    onSelect: (CatalogItem) -> Unit
+    onItemClick: (CatalogItem) -> Unit,
+    onNavigate: (String) -> Unit,
+    status: String
 ) {
-    var trending by remember {
-        mutableStateOf(emptyList<CatalogItem>())
-    }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
-    var movies by remember {
-        mutableStateOf(emptyList<CatalogItem>())
-    }
-
-    var series by remember {
-        mutableStateOf(emptyList<CatalogItem>())
-    }
+    var trending by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
+    var movies by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
+    var series by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
+    var popular by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
 
     var loading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf("") }
+    var section by remember { mutableStateOf("Home") }
 
     LaunchedEffect(Unit) {
-        loading = true
-        error = ""
+        scope.launch {
+            loading = true
+            error = ""
 
-        coroutineScope {
-            launch {
-                try {
-                    trending = loadTrending()
-                } catch (e: Exception) {
-                    error = e.message ?: "Trending titles unavailable."
+            try {
+                val results = coroutineScope {
+                    val trendingTask = async { loadTrending() }
+                    val movieTask = async {
+                        loadCatalog("/movie/popular", "movie")
+                    }
+                    val seriesTask = async {
+                        loadCatalog("/tv/popular", "series")
+                    }
+                    val popularTask = async {
+                        loadCatalog("/movie/top_rated", "movie")
+                    }
+
+                    listOf(
+                        trendingTask.await(),
+                        movieTask.await(),
+                        seriesTask.await(),
+                        popularTask.await()
+                    )
                 }
+
+                trending = results[0]
+                movies = results[1]
+                series = results[2]
+                popular = results[3]
+            } catch (exception: Exception) {
+                error = exception.message ?: "Could not load the catalogue."
+            } finally {
+                loading = false
+            }
+        }
+    }
+
+    val featured = trending.firstOrNull()
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 18.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "REEL",
+                color = Color.White,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Black
+            )
+            Text(
+                "NEST",
+                color = RN_RED,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Black
+            )
+
+            Spacer(Modifier.weight(1f))
+
+            IconButton(onClick = { onNavigate("Search") }) {
+                Icon(Icons.Default.Search, "Search", tint = Color.White)
             }
 
-            launch {
-                try {
-                    movies = loadCatalog(
-                        "/movie/popular",
-                        "movie"
-                    )
-                } catch (_: Exception) {
-                }
-            }
-
-            launch {
-                try {
-                    series = loadCatalog(
-                        "/tv/popular",
-                        "series"
-                    )
-                } catch (_: Exception) {
-                }
+            IconButton(onClick = { onNavigate("Settings") }) {
+                Icon(Icons.Default.Settings, "Settings", tint = Color.White)
             }
         }
 
-        loading = false
-    }
-
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 20.dp)
-    ) {
-        val featured = trending.firstOrNull()
-
-        if (featured != null) {
-            item {
-                Box(
-                    Modifier.fillMaxWidth()
-                        .height(360.dp)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 14.dp),
+            horizontalArrangement = Arrangement.spacedBy(18.dp)
+        ) {
+            listOf("Home", "Discover", "Movies", "Series").forEach { tab ->
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    AsyncImage(
-                        model = featured.backdrop.ifBlank {
-                            featured.poster
-                        },
-                        contentDescription = featured.name,
-                        modifier = Modifier.fillMaxSize(),
-                        contentScale = ContentScale.Crop
+                    Text(
+                        tab,
+                        color = if (section == tab) RN_RED else Color.LightGray,
+                        fontWeight = if (section == tab) FontWeight.Bold else FontWeight.Normal,
+                        modifier = Modifier
+                            .clickable { section = tab }
+                            .padding(vertical = 9.dp)
                     )
 
-                    Box(
-                        Modifier.fillMaxSize()
-                            .background(
-                                Brush.verticalGradient(
-                                    listOf(
-                                        Color.Transparent,
-                                        RN_DARK.copy(alpha = .65f),
-                                        RN_DARK
-                                    )
-                                )
-                            )
-                    )
-
-                    Column(
-                        Modifier.align(Alignment.BottomStart)
-                            .padding(20.dp)
-                    ) {
-                        Text(
-                            "FEATURED THIS WEEK",
-                            color = RN_RED,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 12.sp
+                    if (section == tab) {
+                        Box(
+                            Modifier
+                                .width(24.dp)
+                                .height(3.dp)
+                                .background(RN_RED, RoundedCornerShape(4.dp))
                         )
-
-                        Text(
-                            featured.name,
-                            color = Color.White,
-                            fontWeight = FontWeight.ExtraBold,
-                            fontSize = 28.sp
-                        )
-
-                        Text(
-                            featured.year,
-                            color = Color.LightGray,
-                            fontSize = 12.sp
-                        )
-
-                        Spacer(Modifier.height(10.dp))
-
-                        Button(
-                            onClick = {
-                                onSelect(featured)
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = RN_RED
-                            )
-                        ) {
-                            Icon(
-                                Icons.Default.Info,
-                                contentDescription = null
-                            )
-
-                            Spacer(Modifier.width(6.dp))
-                            Text("Explore title")
-                        }
                     }
                 }
             }
         }
 
-        if (loading) {
-            item {
-                LinearProgressIndicator(
-                    Modifier.fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    color = RN_RED
-                )
+        when {
+            loading -> {
+                Box(
+                    Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        CircularProgressIndicator(color = RN_RED)
+                        Spacer(Modifier.height(12.dp))
+                        Text("Loading ReelNest…", color = Color.LightGray)
+                    }
+                }
+            }
+
+            error.isNotBlank() && trending.isEmpty() -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    verticalArrangement = Arrangement.Center,
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(error, color = Color.White)
+                    Spacer(Modifier.height(15.dp))
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                loading = true
+                                error = ""
+                                try {
+                                    trending = loadTrending()
+                                    movies = loadCatalog("/movie/popular", "movie")
+                                    series = loadCatalog("/tv/popular", "series")
+                                    popular = loadCatalog("/movie/top_rated", "movie")
+                                } catch (e: Exception) {
+                                    error = e.message ?: "Loading failed."
+                                } finally {
+                                    loading = false
+                                }
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = RN_RED
+                        )
+                    ) {
+                        Text("Try Again")
+                    }
+                }
+            }
+
+            else -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    if (section == "Home" || section == "Discover") {
+                        featured?.let { item ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(390.dp)
+                            ) {
+                                AsyncImage(
+                                    model = item.backdrop.ifBlank { item.poster },
+                                    contentDescription = item.name,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+
+                                Box(
+                                    Modifier
+                                        .fillMaxSize()
+                                        .background(
+                                            Brush.verticalGradient(
+                                                listOf(
+                                                    Color.Transparent,
+                                                    RN_DARK.copy(alpha = 0.5f),
+                                                    RN_DARK
+                                                )
+                                            )
+                                        )
+                                )
+
+                                Column(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(20.dp)
+                                ) {
+                                    Text(
+                                        "FEATURED",
+                                        color = RN_RED,
+                                        fontWeight = FontWeight.Bold,
+                                        letterSpacing = 2.sp
+                                    )
+
+                                    Text(
+                                        item.name,
+                                        color = Color.White,
+                                        fontSize = 29.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+
+                                    Text(
+                                        item.overview,
+                                        color = Color.LightGray,
+                                        maxLines = 3
+                                    )
+
+                                    Spacer(Modifier.height(12.dp))
+
+                                    Button(
+                                        onClick = { onItemClick(item) },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = RN_RED
+                                        )
+                                    ) {
+                                        Icon(Icons.Default.PlayArrow, null)
+                                        Text(" Explore")
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    when (section) {
+                        "Movies" -> PosterRow(
+                            "Popular Movies",
+                            movies,
+                            onItemClick
+                        )
+
+                        "Series" -> PosterRow(
+                            "Popular Series",
+                            series,
+                            onItemClick
+                        )
+
+                        "Discover" -> {
+                            PosterRow("Trending Now", trending, onItemClick)
+                            PosterRow("Popular Movies", movies, onItemClick)
+                            PosterRow("Popular Series", series, onItemClick)
+                            PosterRow("Top Rated", popular, onItemClick)
+                        }
+
+                        else -> {
+                            PosterRow("Trending Now", trending, onItemClick)
+                            PosterRow("Popular Movies", movies, onItemClick)
+                            PosterRow("Popular Series", series, onItemClick)
+                            PosterRow("Top Rated Movies", popular, onItemClick)
+                        }
+                    }
+
+                    Spacer(Modifier.height(90.dp))
+                }
             }
         }
 
-        if (error.isNotBlank()) {
-            item {
-                Text(
-                    error,
-                    color = Color(0xFFFF7777),
-                    modifier = Modifier.padding(16.dp)
-                )
-            }
-        }
-
-        item {
-            PosterRow("Trending now", trending, onSelect)
-        }
-
-        item {
-            PosterRow("Popular movies", movies, onSelect)
-        }
-
-        item {
-            PosterRow("Popular series", series, onSelect)
-        }
-
-        item {
-            PosterRow(
-                "More to discover",
-                (trending + movies + series)
-                    .distinctBy { it.type + it.id },
-                onSelect
+        NavigationBar(
+            containerColor = Color(0xFF19191F),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            val destinations = listOf(
+                "Home" to Icons.Default.Home,
+                "Search" to Icons.Default.Search,
+                "My List" to Icons.Default.Bookmark,
+                "Add-ons" to Icons.Default.Extension
             )
+
+            destinations.forEach { (name, icon) ->
+                NavigationBarItem(
+                    selected = false,
+                    onClick = { onNavigate(name) },
+                    icon = { Icon(icon, null) },
+                    label = { Text(name, fontSize = 10.sp) },
+                    colors = NavigationBarItemDefaults.colors(
+                        unselectedIconColor = Color.LightGray,
+                        unselectedTextColor = Color.LightGray,
+                        selectedIconColor = RN_RED,
+                        indicatorColor = RN_RED.copy(alpha = 0.15f)
+                    )
+                )
+            }
         }
     }
 }
@@ -1230,58 +1307,63 @@ private fun HomePage(
 private fun PosterRow(
     title: String,
     items: List<CatalogItem>,
-    onSelect: (CatalogItem) -> Unit
+    onItemClick: (CatalogItem) -> Unit
 ) {
     if (items.isEmpty()) return
 
-    Column(Modifier.padding(top = 18.dp)) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 18.dp)
+    ) {
         Text(
             title,
             color = Color.White,
-            fontWeight = FontWeight.Bold,
             fontSize = 19.sp,
-            modifier = Modifier.padding(
-                start = 16.dp,
-                bottom = 10.dp
-            )
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(horizontal = 16.dp)
         )
 
+        Spacer(Modifier.height(12.dp))
+
         LazyRow(
-            contentPadding = PaddingValues(horizontal = 16.dp),
+            contentPadding = PaddingValues(horizontal = 14.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             items(
-                items,
-                key = { it.type + it.id }
+                items = items,
+                key = { "${it.type}_${it.id}" }
             ) { item ->
                 Column(
-                    Modifier.width(124.dp)
-                        .clickable {
-                            onSelect(item)
-                        }
+                    modifier = Modifier
+                        .width(125.dp)
+                        .clickable { onItemClick(item) }
                 ) {
                     AsyncImage(
                         model = item.poster,
                         contentDescription = item.name,
-                        modifier = Modifier.fillMaxWidth()
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .fillMaxWidth()
                             .height(180.dp)
-                            .clip(RoundedCornerShape(11.dp)),
-                        contentScale = ContentScale.Crop
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(RN_CARD)
                     )
+
+                    Spacer(Modifier.height(7.dp))
 
                     Text(
                         item.name,
                         color = Color.White,
-                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
-                        maxLines = 2
+                        maxLines = 2,
+                        fontSize = 13.sp
                     )
 
                     Text(
-                        "${if (item.type == "series") "Series" else "Movie"} • ${item.year}",
+                        item.year,
                         color = Color.LightGray,
-                        fontSize = 10.sp,
-                        maxLines = 1
+                        fontSize = 11.sp
                     )
                 }
             }
@@ -1291,104 +1373,60 @@ private fun PosterRow(
 
 @Composable
 private fun SearchPage(
-    onSelect: (CatalogItem) -> Unit
+    onBack: () -> Unit,
+    onItemClick: (CatalogItem) -> Unit
 ) {
     var query by remember { mutableStateOf("") }
     var year by remember { mutableStateOf("") }
-    var type by remember { mutableStateOf("All") }
-    var minimumRating by remember { mutableStateOf("0") }
-
-    var results by remember {
-        mutableStateOf(emptyList<CatalogItem>())
-    }
-
+    var results by remember { mutableStateOf<List<CatalogItem>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
 
     val scope = rememberCoroutineScope()
 
     Column(
-        Modifier.fillMaxSize().padding(16.dp)
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+            .padding(16.dp)
     ) {
-        Text(
-            "Discover",
-            color = Color.White,
-            fontSize = 25.sp,
-            fontWeight = FontWeight.Bold
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    Icons.Default.ArrowBack,
+                    null,
+                    tint = Color.White
+                )
+            }
 
-        Spacer(Modifier.height(12.dp))
+            Text(
+                "Search ReelNest",
+                color = Color.White,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
 
         OutlinedTextField(
             value = query,
             onValueChange = { query = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Search movies and series") },
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = RN_RED,
-                unfocusedBorderColor = Color.Gray
-            )
+            placeholder = { Text("Search movies and series") },
+            leadingIcon = { Icon(Icons.Default.Search, null) },
+            singleLine = true
         )
 
-        Spacer(Modifier.height(8.dp))
-
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf("All", "Movies", "Series").forEach { choice ->
-                FilterChip(
-                    selected = type == choice,
-                    onClick = { type = choice },
-                    label = { Text(choice) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = RN_RED,
-                        selectedLabelColor = Color.White
-                    )
-                )
-            }
-        }
+        Spacer(Modifier.height(10.dp))
 
         OutlinedTextField(
             value = year,
-            onValueChange = {
-                year = it.filter(Char::isDigit).take(4)
-            },
+            onValueChange = { year = it.filter(Char::isDigit).take(4) },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Release year (optional)") },
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = RN_RED
-            )
+            placeholder = { Text("Release year (optional)") },
+            singleLine = true
         )
 
-        Text(
-            "Minimum rating",
-            color = Color.LightGray,
-            fontSize = 12.sp
-        )
-
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf("0", "5", "6", "7", "8").forEach { score ->
-                FilterChip(
-                    selected = minimumRating == score,
-                    onClick = { minimumRating = score },
-                    label = {
-                        Text(if (score == "0") "Any" else "$score+")
-                    },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = RN_RED,
-                        selectedLabelColor = Color.White
-                    )
-                )
-            }
-        }
+        Spacer(Modifier.height(12.dp))
 
         Button(
             onClick = {
@@ -1397,80 +1435,67 @@ private fun SearchPage(
                     error = ""
 
                     try {
-                        val found = searchCatalog(query, year)
-
-                        val typed = when (type) {
-                            "Movies" -> found.filter {
-                                it.type == "movie"
-                            }
-
-                            "Series" -> found.filter {
-                                it.type == "series"
-                            }
-
-                            else -> found
-                        }
-
-                        val floor = minimumRating.toDoubleOrNull() ?: 0.0
-
-                        results = typed.filter {
-                            (it.rating.toDoubleOrNull() ?: 0.0) >= floor
-                        }
+                        results = searchCatalog(query, year)
                     } catch (e: Exception) {
                         error = e.message ?: "Search failed."
-                        results = emptyList()
+                    } finally {
+                        loading = false
                     }
-
-                    loading = false
                 }
             },
             enabled = query.isNotBlank() && !loading,
-            modifier = Modifier.fillMaxWidth(),
             colors = ButtonDefaults.buttonColors(
                 containerColor = RN_RED
-            )
+            ),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text(if (loading) "Searching..." else "Search")
+            if (loading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(19.dp),
+                    color = Color.White,
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Text("Search")
+            }
         }
 
         if (error.isNotBlank()) {
-            Text(
-                error,
-                color = Color(0xFFFF7777),
-                fontSize = 12.sp
-            )
+            Text(error, color = RN_RED, modifier = Modifier.padding(top = 12.dp))
         }
 
         LazyColumn(
-            Modifier.weight(1f),
-            contentPadding = PaddingValues(vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             items(
-                results,
-                key = { it.type + it.id }
+                items = results,
+                key = { "${it.type}_${it.id}" }
             ) { item ->
                 Row(
-                    Modifier.fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
                         .background(RN_CARD)
-                        .clickable {
-                            onSelect(item)
-                        }
-                        .padding(10.dp),
+                        .clickable { onItemClick(item) }
+                        .padding(9.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     AsyncImage(
                         model = item.poster,
                         contentDescription = item.name,
-                        modifier = Modifier.width(70.dp)
-                            .height(100.dp)
-                            .clip(RoundedCornerShape(8.dp)),
-                        contentScale = ContentScale.Crop
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .width(75.dp)
+                            .height(105.dp)
+                            .clip(RoundedCornerShape(7.dp))
                     )
 
                     Column(
-                        Modifier.weight(1f)
+                        modifier = Modifier
+                            .weight(1f)
                             .padding(start = 12.dp)
                     ) {
                         Text(
@@ -1480,16 +1505,18 @@ private fun SearchPage(
                         )
 
                         Text(
-                            "${item.type} • ${item.year} • ★ ${item.rating}",
+                            "${item.type.replaceFirstChar { it.uppercase() }} • ${item.year}",
                             color = Color.LightGray,
-                            fontSize = 11.sp
+                            fontSize = 12.sp
                         )
+
+                        Spacer(Modifier.height(6.dp))
 
                         Text(
                             item.overview,
                             color = Color.LightGray,
-                            fontSize = 11.sp,
-                            maxLines = 3
+                            maxLines = 3,
+                            fontSize = 12.sp
                         )
                     }
                 }
@@ -1501,239 +1528,202 @@ private fun SearchPage(
 @Composable
 private fun DetailPage(
     item: CatalogItem,
-    saved: Boolean,
-    busy: Boolean,
-    status: String,
+    isSaved: Boolean,
     onBack: () -> Unit,
-    onSave: () -> Unit,
-    onTrailer: (String) -> Unit,
-    onPlay: () -> Unit
+    onToggleSaved: () -> Unit,
+    onPlay: (Int, Int) -> Unit
 ) {
-    var seasons by remember {
-        mutableStateOf(emptyList<SeasonInfo>())
+    val scope = rememberCoroutineScope()
+
+    var details by remember(item.id) {
+        mutableStateOf(item)
     }
 
-    var episodes by remember {
-        mutableStateOf(emptyList<EpisodeInfo>())
+    var seasons by remember(item.id) {
+        mutableStateOf<List<SeasonInfo>>(emptyList())
     }
 
-    var selectedSeason by remember {
+    var episodes by remember(item.id) {
+        mutableStateOf<List<EpisodeInfo>>(emptyList())
+    }
+
+    var selectedSeason by remember(item.id) {
         mutableIntStateOf(1)
     }
 
-    var loadingDetails by remember {
-        mutableStateOf(false)
-    }
+    var loading by remember { mutableStateOf(true) }
+    var error by remember { mutableStateOf("") }
 
-    val scope = rememberCoroutineScope()
-
-    LaunchedEffect(item.id, item.type) {
-        if (item.type == "series") {
-            loadingDetails = true
+    LaunchedEffect(item.id) {
+        scope.launch {
+            loading = true
 
             try {
-                seasons = loadSeasons(item)
-                val firstSeason = seasons.firstOrNull {
-                    it.seasonNumber > 0
-                }
+                details = loadDetails(item)
 
-                if (firstSeason != null) {
-                    selectedSeason = firstSeason.seasonNumber
-                    episodes = loadEpisodes(
-                        item,
-                        selectedSeason
-                    )
+                if (item.type == "series") {
+                    seasons = loadSeasons(item)
+                    selectedSeason = seasons.firstOrNull()?.number ?: 1
+                    episodes = loadEpisodes(item, selectedSeason)
                 }
-            } catch (_: Exception) {
-                episodes = emptyList()
+            } catch (e: Exception) {
+                error = e.message ?: "Could not load details."
+            } finally {
+                loading = false
             }
-
-            loadingDetails = false
         }
     }
 
     Column(
-        Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
             .verticalScroll(rememberScrollState())
     ) {
         Box(
-            Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
                 .height(270.dp)
         ) {
             AsyncImage(
-                model = item.backdrop.ifBlank { item.poster },
-                contentDescription = item.name,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
+                model = details.backdrop.ifBlank { details.poster },
+                contentDescription = details.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
             )
 
             Box(
-                Modifier.fillMaxSize()
+                Modifier
+                    .fillMaxSize()
                     .background(
                         Brush.verticalGradient(
-                            listOf(
-                                Color.Black.copy(alpha = .15f),
-                                RN_DARK.copy(alpha = .7f),
-                                RN_DARK
-                            )
+                            listOf(Color.Transparent, RN_DARK)
                         )
                     )
             )
 
             IconButton(
                 onClick = onBack,
-                modifier = Modifier.align(Alignment.TopStart)
+                modifier = Modifier
+                    .align(Alignment.TopStart)
                     .padding(8.dp)
-                    .background(
-                        Color.Black.copy(alpha = .5f),
-                        CircleShape
-                    )
+                    .background(Color.Black.copy(alpha = 0.45f), CircleShape)
             ) {
-                Icon(
-                    Icons.Default.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White
-                )
-            }
-
-            Column(
-                Modifier.align(Alignment.BottomStart)
-                    .padding(18.dp)
-            ) {
-                Text(
-                    item.name,
-                    color = Color.White,
-                    fontSize = 27.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-
-                Text(
-                    "${item.year}  •  ${item.type.uppercase()}  •  ★ ${item.rating}",
-                    color = Color.LightGray,
-                    fontSize = 12.sp
-                )
+                Icon(Icons.Default.ArrowBack, null, tint = Color.White)
             }
         }
 
-        Row(
-            Modifier.fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Button(
-                onClick = onPlay,
-                enabled = !busy,
-                modifier = Modifier.weight(1f),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = RN_RED
-                )
-            ) {
-                Icon(
-                    Icons.Default.PlayArrow,
-                    contentDescription = null
-                )
-
-                Spacer(Modifier.width(5.dp))
-                Text(if (busy) "Finding..." else "Find streams")
-            }
-
-            OutlinedButton(
-                onClick = onSave,
-                modifier = Modifier.weight(1f)
-            ) {
-                Icon(
-                    if (saved) Icons.Default.Bookmark
-                    else Icons.Default.BookmarkBorder,
-                    contentDescription = null
-                )
-
-                Spacer(Modifier.width(5.dp))
-                Text(if (saved) "Saved" else "My List")
-            }
-        }
-
-        if (status.isNotBlank()) {
+        Column(Modifier.padding(horizontal = 18.dp)) {
             Text(
-                status,
-                color = if (status.contains("No streams", true))
-                    Color(0xFFFF8585) else Color.LightGray,
-                modifier = Modifier.padding(horizontal = 18.dp),
-                fontSize = 12.sp
-            )
-        }
-
-        Text(
-            "Overview",
-            color = Color.White,
-            fontSize = 19.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(
-                start = 18.dp,
-                top = 15.dp,
-                bottom = 8.dp
-            )
-        )
-
-        Text(
-            item.overview.ifBlank {
-                "No description is available for this title."
-            },
-            color = Color.LightGray,
-            fontSize = 14.sp,
-            lineHeight = 21.sp,
-            modifier = Modifier.padding(horizontal = 18.dp)
-        )
-
-        if (item.type == "series") {
-            Spacer(Modifier.height(22.dp))
-
-            Text(
-                "Episodes",
+                details.name,
                 color = Color.White,
-                fontSize = 19.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.padding(horizontal = 18.dp)
+                fontSize = 27.sp,
+                fontWeight = FontWeight.Bold
             )
 
-            if (loadingDetails) {
+            Text(
+                "${details.year}  •  ${details.type.replaceFirstChar { it.uppercase() }}  •  ★ ${details.rating}",
+                color = Color.LightGray,
+                fontSize = 13.sp
+            )
+
+            if (details.genres.isNotEmpty()) {
+                Text(
+                    details.genres.joinToString("  •  "),
+                    color = RN_RED,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Text(
+                details.overview.ifBlank { "No description available." },
+                color = Color.LightGray,
+                fontSize = 14.sp
+            )
+
+            Spacer(Modifier.height(16.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Button(
+                    onClick = { onPlay(1, 1) },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = RN_RED
+                    )
+                ) {
+                    Icon(Icons.Default.PlayArrow, null)
+                    Text(" Play")
+                }
+
+                OutlinedButton(onClick = onToggleSaved) {
+                    Icon(
+                        if (isSaved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder,
+                        null
+                    )
+                    Text(if (isSaved) " Saved" else " My List")
+                }
+            }
+
+            if (details.trailer.isNotBlank()) {
+                OutlinedButton(
+                    onClick = {
+                        val intent = Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse(details.trailer)
+                        )
+                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        LocalContext.current.startActivity(intent)
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Default.SmartDisplay, null)
+                    Text(" Watch Trailer")
+                }
+            }
+
+            if (loading) {
                 LinearProgressIndicator(
-                    Modifier.fillMaxWidth()
-                        .padding(18.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     color = RN_RED
                 )
             }
 
-            if (seasons.isNotEmpty()) {
-                LazyRow(
-                    contentPadding = PaddingValues(14.dp),
+            if (error.isNotBlank()) {
+                Text(error, color = RN_RED)
+            }
+
+            if (details.type == "series" && seasons.isNotEmpty()) {
+                Spacer(Modifier.height(22.dp))
+
+                Text(
+                    "Seasons & Episodes",
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                Spacer(Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    items(seasons) { season ->
+                    seasons.forEach { season ->
                         FilterChip(
-                            selected = selectedSeason == season.seasonNumber,
+                            selected = selectedSeason == season.number,
                             onClick = {
-                                selectedSeason = season.seasonNumber
+                                selectedSeason = season.number
 
                                 scope.launch {
-                                    loadingDetails = true
-
                                     try {
-                                        episodes = loadEpisodes(
-                                            item,
-                                            selectedSeason
-                                        )
+                                        episodes = loadEpisodes(item, season.number)
                                     } catch (_: Exception) {
                                         episodes = emptyList()
                                     }
-
-                                    loadingDetails = false
                                 }
                             },
-                            label = {
-                                Text(
-                                    "Season ${season.seasonNumber}"
-                                )
-                            },
+                            label = { Text(season.name) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = RN_RED,
                                 selectedLabelColor = Color.White
@@ -1741,37 +1731,42 @@ private fun DetailPage(
                         )
                     }
                 }
-            }
 
-            if (episodes.isEmpty() && !loadingDetails) {
-                Text(
-                    "No episode information available.",
-                    color = Color.LightGray,
-                    modifier = Modifier.padding(18.dp)
-                )
-            }
-
-            episodes.forEach { episode ->
-                Row(
-                    Modifier.fillMaxWidth()
-                        .padding(
-                            horizontal = 16.dp,
-                            vertical = 6.dp
-                        )
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(RN_CARD)
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            "Episode ${episode.episodeNumber}: ${episode.name}",
-                            color = Color.White,
-                            fontWeight = FontWeight.SemiBold,
-                            fontSize = 13.sp
+                episodes.forEach { episode ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 7.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(RN_CARD)
+                            .clickable {
+                                onPlay(selectedSeason, episode.number)
+                            }
+                            .padding(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AsyncImage(
+                            model = episode.still.ifBlank { details.backdrop },
+                            contentDescription = episode.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .width(105.dp)
+                                .height(70.dp)
+                                .clip(RoundedCornerShape(7.dp))
                         )
 
-                        if (episode.overview.isNotBlank()) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = 10.dp)
+                        ) {
+                            Text(
+                                "Episode ${episode.number}: ${episode.name}",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 2
+                            )
+
                             Text(
                                 episode.overview,
                                 color = Color.LightGray,
@@ -1779,52 +1774,68 @@ private fun DetailPage(
                                 maxLines = 2
                             )
                         }
+
+                        Icon(
+                            Icons.Default.PlayCircle,
+                            null,
+                            tint = RN_RED
+                        )
                     }
                 }
             }
-        }
 
-        Spacer(Modifier.height(30.dp))
+            if (details.cast.isNotEmpty()) {
+                Spacer(Modifier.height(22.dp))
+
+                Text(
+                    "Cast",
+                    color = Color.White,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold
+                )
+
+                details.cast.forEach { person ->
+                    Column(Modifier.padding(vertical = 6.dp)) {
+                        Text(person.first, color = Color.White)
+                        Text(
+                            person.second,
+                            color = Color.LightGray,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(35.dp))
+        }
     }
 }
 
 @Composable
 private fun LibraryPage(
-    saved: List<CatalogItem>,
-    history: List<CatalogItem>,
-    onSelect: (CatalogItem) -> Unit,
+    title: String,
+    items: List<CatalogItem>,
+    onBack: () -> Unit,
+    onItemClick: (CatalogItem) -> Unit,
     onRemove: (CatalogItem) -> Unit
 ) {
-    var selectedTab by remember {
-        mutableStateOf("My List")
-    }
-
-    val items = if (selectedTab == "My List") saved else history
-
-    Column(Modifier.fillMaxSize()) {
-        Text(
-            "Your Library",
-            color = Color.White,
-            fontSize = 25.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(18.dp)
-        )
-
-        Row(
-            Modifier.padding(horizontal = 16.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            listOf("My List", "History").forEach { choice ->
-                FilterChip(
-                    selected = selectedTab == choice,
-                    onClick = { selectedTab = choice },
-                    label = { Text(choice) },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = RN_RED,
-                        selectedLabelColor = Color.White
-                    )
-                )
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+            .padding(16.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, null, tint = Color.White)
             }
+
+            Text(
+                title,
+                color = Color.White,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
 
         if (items.isEmpty()) {
@@ -1833,43 +1844,40 @@ private fun LibraryPage(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    if (selectedTab == "My List")
-                        "Your saved titles will appear here."
-                    else
-                        "Your watch history will appear here.",
+                    "Nothing here yet.",
                     color = Color.LightGray
                 )
             }
         } else {
             LazyColumn(
-                contentPadding = PaddingValues(16.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 items(
-                    items,
-                    key = { it.type + it.id }
+                    items = items,
+                    key = { "${it.type}_${it.id}" }
                 ) { item ->
                     Row(
-                        Modifier.fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
                             .background(RN_CARD)
-                            .clickable {
-                                onSelect(item)
-                            }
-                            .padding(10.dp),
+                            .clickable { onItemClick(item) }
+                            .padding(9.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         AsyncImage(
                             model = item.poster,
                             contentDescription = item.name,
-                            modifier = Modifier.width(72.dp)
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .width(75.dp)
                                 .height(105.dp)
-                                .clip(RoundedCornerShape(8.dp)),
-                            contentScale = ContentScale.Crop
+                                .clip(RoundedCornerShape(7.dp))
                         )
 
                         Column(
-                            Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
                                 .padding(horizontal = 12.dp)
                         ) {
                             Text(
@@ -1879,147 +1887,171 @@ private fun LibraryPage(
                             )
 
                             Text(
-                                "${item.type} • ${item.year}",
+                                "${item.year} • ${item.type}",
                                 color = Color.LightGray,
-                                fontSize = 11.sp
+                                fontSize = 12.sp
                             )
                         }
 
-                        if (selectedTab == "My List") {
-                            IconButton(
-                                onClick = {
-                                    onRemove(item)
-                                }
-                            ) {
-                                Icon(
-                                    Icons.Default.DeleteOutline,
-                                    contentDescription = "Remove",
-                                    tint = Color.LightGray
-                                )
-                            }
+                        IconButton(onClick = { onRemove(item) }) {
+                            Icon(
+                                Icons.Default.Delete,
+                                "Remove",
+                                tint = RN_RED
+                            )
                         }
                     }
                 }
             }
         }
     }
-}
-
-@Composable
+}@Composable
 private fun AddonsPage(
     addons: List<AddonInfo>,
     busy: Boolean,
     status: String,
+    onBack: () -> Unit,
     onInstall: (String) -> Unit,
     onRemove: (AddonInfo) -> Unit
 ) {
-    var url by remember { mutableStateOf("") }
+    var manifestUrl by remember { mutableStateOf("") }
 
     Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
             .padding(16.dp)
     ) {
-        Text(
-            "Add-ons",
-            color = Color.White,
-            fontSize = 25.sp,
-            fontWeight = FontWeight.Bold
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, null, tint = Color.White)
+            }
+
+            Text(
+                "Add-ons",
+                color = Color.White,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
 
         Text(
-            "Install compatible add-ons using their manifest URL.",
-            color = Color.LightGray,
-            fontSize = 12.sp,
-            modifier = Modifier.padding(top = 5.dp, bottom = 16.dp)
+            "Install compatible Stremio-style add-ons using their manifest URL.",
+            color = Color.LightGray
         )
+
+        Spacer(Modifier.height(16.dp))
 
         OutlinedTextField(
-            value = url,
-            onValueChange = { url = it },
+            value = manifestUrl,
+            onValueChange = { manifestUrl = it },
             modifier = Modifier.fillMaxWidth(),
-            label = { Text("Add-on manifest URL") },
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = RN_RED
-            )
+            placeholder = { Text("Enter manifest URL") },
+            singleLine = true
         )
+
+        Spacer(Modifier.height(10.dp))
 
         Button(
             onClick = {
-                onInstall(url.trim())
-                url = ""
+                onInstall(manifestUrl)
+                manifestUrl = ""
             },
-            enabled = url.isNotBlank() && !busy,
-            modifier = Modifier.fillMaxWidth(),
+            enabled = manifestUrl.isNotBlank() && !busy,
             colors = ButtonDefaults.buttonColors(
                 containerColor = RN_RED
-            )
+            ),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text(if (busy) "Installing..." else "Install add-on")
+            if (busy) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    color = Color.White,
+                    strokeWidth = 2.dp
+                )
+            } else {
+                Icon(Icons.Default.Add, null)
+                Text(" Install Add-on")
+            }
         }
 
         if (status.isNotBlank()) {
             Text(
                 status,
-                color = Color.LightGray,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(vertical = 10.dp)
+                color = if (status.contains("failed", true) ||
+                    status.contains("couldn't", true)
+                ) RN_RED else Color.LightGray,
+                modifier = Modifier.padding(vertical = 12.dp)
             )
         }
 
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(12.dp))
 
         Text(
-            "Installed add-ons (${addons.size})",
+            "Installed Add-ons (${addons.size})",
             color = Color.White,
-            fontWeight = FontWeight.Bold,
-            fontSize = 18.sp
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold
         )
 
-        if (addons.isEmpty()) {
-            Text(
-                "No add-ons installed yet.",
-                color = Color.LightGray,
-                modifier = Modifier.padding(top = 12.dp)
-            )
-        }
+        Spacer(Modifier.height(10.dp))
 
-        addons.forEach { addon ->
-            Row(
-                Modifier.fillMaxWidth()
-                    .padding(vertical = 6.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(RN_CARD)
-                    .padding(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Default.Extension,
-                    contentDescription = null,
-                    tint = RN_RED
-                )
-
-                Text(
-                    addon.name,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f)
-                        .padding(horizontal = 10.dp)
-                )
-
-                IconButton(
-                    onClick = {
-                        onRemove(addon)
-                    }
+        LazyColumn(
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            items(
+                items = addons,
+                key = { it.id }
+            ) { addon ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(RN_CARD)
+                        .padding(13.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        Icons.Default.DeleteOutline,
-                        contentDescription = "Remove add-on",
-                        tint = Color.LightGray
+                        Icons.Default.Extension,
+                        null,
+                        tint = RN_RED,
+                        modifier = Modifier.size(30.dp)
                     )
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(horizontal = 12.dp)
+                    ) {
+                        Text(
+                            addon.name,
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        Text(
+                            "Version ${addon.version}",
+                            color = Color.LightGray,
+                            fontSize = 12.sp
+                        )
+
+                        if (addon.description.isNotBlank()) {
+                            Text(
+                                addon.description,
+                                color = Color.LightGray,
+                                fontSize = 11.sp,
+                                maxLines = 2
+                            )
+                        }
+                    }
+
+                    IconButton(onClick = { onRemove(addon) }) {
+                        Icon(
+                            Icons.Default.Delete,
+                            "Remove add-on",
+                            tint = RN_RED
+                        )
+                    }
                 }
             }
         }
@@ -2029,74 +2061,56 @@ private fun AddonsPage(
 @Composable
 private fun SimpleLinksPage(
     title: String,
-    firstLabel: String,
-    firstValue: String,
-    secondLabel: String,
-    secondValue: String,
-    onSave: (String, String) -> Unit
+    subtitle: String,
+    onBack: () -> Unit,
+    actionText: String,
+    onAction: () -> Unit
 ) {
-    var first by remember(firstValue) {
-        mutableStateOf(firstValue)
-    }
-
-    var second by remember(secondValue) {
-        mutableStateOf(secondValue)
-    }
-
     Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
             .padding(18.dp)
     ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, null, tint = Color.White)
+            }
+
+            Text(
+                title,
+                color = Color.White,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(Modifier.height(22.dp))
+
+        Icon(
+            Icons.Default.Extension,
+            null,
+            tint = RN_RED,
+            modifier = Modifier.size(55.dp)
+        )
+
+        Spacer(Modifier.height(15.dp))
+
         Text(
-            title,
-            color = Color.White,
-            fontSize = 24.sp,
-            fontWeight = FontWeight.Bold
+            subtitle,
+            color = Color.LightGray
         )
 
-        Spacer(Modifier.height(18.dp))
-
-        OutlinedTextField(
-            value = first,
-            onValueChange = { first = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text(firstLabel) },
-            minLines = 4,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = RN_RED
-            )
-        )
-
-        Spacer(Modifier.height(14.dp))
-
-        OutlinedTextField(
-            value = second,
-            onValueChange = { second = it },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text(secondLabel) },
-            minLines = 4,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = RN_RED
-            )
-        )
-
-        Spacer(Modifier.height(18.dp))
+        Spacer(Modifier.height(22.dp))
 
         Button(
-            onClick = {
-                onSave(first, second)
-            },
-            modifier = Modifier.fillMaxWidth(),
+            onClick = onAction,
             colors = ButtonDefaults.buttonColors(
                 containerColor = RN_RED
-            )
+            ),
+            modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Save changes")
+            Text(actionText)
         }
     }
 }
@@ -2104,45 +2118,55 @@ private fun SimpleLinksPage(
 @Composable
 private fun SettingsPage(
     autoplayEnabled: Boolean,
-    onAutoplayChange: (Boolean) -> Unit
+    onAutoplayChange: (Boolean) -> Unit,
+    onBack: () -> Unit,
+    onHistory: () -> Unit
 ) {
     Column(
-        Modifier.fillMaxSize()
-            .verticalScroll(rememberScrollState())
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
             .padding(18.dp)
     ) {
-        Text(
-            "Settings",
-            color = Color.White,
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Bold
-        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.Default.ArrowBack, null, tint = Color.White)
+            }
 
-        Spacer(Modifier.height(20.dp))
+            Text(
+                "Settings",
+                color = Color.White,
+                fontSize = 23.sp,
+                fontWeight = FontWeight.Bold
+            )
+        }
+
+        Spacer(Modifier.height(22.dp))
 
         Text(
             "Playback",
             color = RN_RED,
-            fontWeight = FontWeight.Bold,
-            fontSize = 15.sp
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold
         )
 
         Row(
-            Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
                 .padding(vertical = 14.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(Modifier.weight(1f)) {
                 Text(
-                    "Autoplay",
+                    "Autoplay next",
                     color = Color.White,
                     fontWeight = FontWeight.SemiBold
                 )
 
                 Text(
-                    "Automatically prepare the next playable title.",
+                    "Automatically prepare the next playable episode or movie.",
                     color = Color.LightGray,
-                    fontSize = 11.sp
+                    fontSize = 12.sp
                 )
             }
 
@@ -2158,13 +2182,42 @@ private fun SettingsPage(
 
         HorizontalDivider(color = Color.DarkGray)
 
-        Spacer(Modifier.height(20.dp))
+        Spacer(Modifier.height(22.dp))
+
+        Text(
+            "Library",
+            color = RN_RED,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold
+        )
+
+        ListItem(
+            headlineContent = {
+                Text("Watch History", color = Color.White)
+            },
+            supportingContent = {
+                Text("View your recently watched titles.", color = Color.LightGray)
+            },
+            leadingContent = {
+                Icon(
+                    Icons.Default.History,
+                    null,
+                    tint = RN_RED
+                )
+            },
+            modifier = Modifier.clickable { onHistory() },
+            colors = ListItemDefaults.colors(
+                containerColor = Color.Transparent
+            )
+        )
+
+        Spacer(Modifier.height(25.dp))
 
         Text(
             "About ReelNest",
             color = RN_RED,
-            fontWeight = FontWeight.Bold,
-            fontSize = 15.sp
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold
         )
 
         Spacer(Modifier.height(10.dp))
@@ -2172,29 +2225,17 @@ private fun SettingsPage(
         Text(
             "ReelNest 1.8.1",
             color = Color.White,
-            fontWeight = FontWeight.Bold,
-            fontSize = 18.sp
+            fontWeight = FontWeight.Bold
         )
 
         Text(
             "Performance & Cinematic Startup",
             color = Color.LightGray,
-            fontSize = 12.sp
+            fontSize = 13.sp
         )
 
-        Spacer(Modifier.height(20.dp))
-
         Text(
-            "TMDB provides movie and television metadata. ReelNest is an independent application and is not affiliated with Netflix or TMDB.",
-            color = Color.Gray,
-            fontSize = 11.sp,
-            lineHeight = 17.sp
-        )
-
-        Spacer(Modifier.height(18.dp))
-
-        Text(
-            "Trakt integration is paused for this release.",
+            "Discover. Stream. Enjoy.",
             color = Color.LightGray,
             fontSize = 12.sp
         )
@@ -2203,20 +2244,40 @@ private fun SettingsPage(
 
 @Composable
 private fun PlayerPage(
+    item: CatalogItem,
     stream: StreamInfo,
+    season: Int,
+    episode: Int,
+    nextPlayback: NextPlayback?,
+    autoplayEnabled: Boolean,
+    busy: Boolean,
+    onPlaybackEnded: () -> Unit,
+    onPlayNext: () -> Unit,
+    onCancelNext: () -> Unit,
+    onAutoplayChange: (Boolean) -> Unit,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
 
-    var playerError by remember {
+    var playerError by remember(stream.url) {
         mutableStateOf("")
+    }
+
+    var countdown by remember(stream.url) {
+        mutableIntStateOf(10)
+    }
+
+    var ended by remember(stream.url) {
+        mutableStateOf(false)
+    }
+
+    var countdownActive by remember(stream.url) {
+        mutableStateOf(false)
     }
 
     val exoPlayer = remember(stream.url) {
         ExoPlayer.Builder(context).build().apply {
-            setMediaItem(
-                MediaItem.fromUri(stream.url)
-            )
+            setMediaItem(MediaItem.fromUri(stream.url))
             prepare()
             playWhenReady = true
         }
@@ -2224,9 +2285,15 @@ private fun PlayerPage(
 
     DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED && !ended) {
+                    ended = true
+                    onPlaybackEnded()
+                }
+            }
+
             override fun onPlayerError(error: PlaybackException) {
-                playerError = error.message
-                    ?: "Playback error. Try another stream."
+                playerError = error.message ?: "Playback failed."
             }
         }
 
@@ -2238,76 +2305,195 @@ private fun PlayerPage(
         }
     }
 
+    LaunchedEffect(nextPlayback, autoplayEnabled, ended) {
+        if (ended && nextPlayback != null && autoplayEnabled) {
+            countdownActive = true
+            countdown = 10
+
+            while (countdown > 0 && countdownActive) {
+                delay(1000)
+                countdown--
+            }
+
+            if (countdownActive && countdown == 0) {
+                onPlayNext()
+            }
+        } else {
+            countdownActive = false
+        }
+    }
+
     Column(
-        Modifier.fillMaxSize()
+        modifier = Modifier
+            .fillMaxSize()
             .background(Color.Black)
     ) {
-        Row(
-            Modifier.fillMaxWidth()
-                .background(Color(0xFF17171D))
-                .padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(
-                    Icons.Default.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White
-                )
-            }
-
-            Column(Modifier.weight(1f)) {
-                Text(
-                    "ReelNest Player",
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold
-                )
-
-                Text(
-                    stream.name,
-                    color = Color.LightGray,
-                    fontSize = 11.sp,
-                    maxLines = 1
-                )
-            }
-        }
-
         Box(
-            Modifier.fillMaxWidth()
+            modifier = Modifier
+                .fillMaxWidth()
                 .weight(1f)
-                .background(Color.Black),
-            contentAlignment = Alignment.Center
+                .background(Color.Black)
         ) {
             AndroidView(
                 factory = { viewContext ->
                     PlayerView(viewContext).apply {
                         player = exoPlayer
                         useController = true
-                        setShowBuffering(
-                            PlayerView.SHOW_BUFFERING_ALWAYS
-                        )
+                        controllerAutoShow = true
+                        keepScreenOn = true
                     }
                 },
-                modifier = Modifier.fillMaxWidth()
-                    .aspectRatio(16f / 9f)
+                modifier = Modifier.fillMaxSize(),
+                update = { it.player = exoPlayer }
             )
+
+            IconButton(
+                onClick = onBack,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(8.dp)
+                    .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+            ) {
+                Icon(
+                    Icons.Default.ArrowBack,
+                    null,
+                    tint = Color.White
+                )
+            }
         }
 
-        if (playerError.isNotBlank()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(Color(0xFF17171D))
+                .padding(15.dp)
+        ) {
             Text(
-                playerError,
-                color = Color(0xFFFF7777),
-                modifier = Modifier.padding(14.dp),
+                item.name,
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            if (item.type == "series") {
+                Text(
+                    "Season $season • Episode $episode",
+                    color = Color.LightGray,
+                    fontSize = 12.sp
+                )
+            }
+
+            Text(
+                "Source: ${stream.addon}",
+                color = Color.LightGray,
                 fontSize = 12.sp
             )
-        }
 
-        Text(
-            "If playback fails, return and try another available stream.",
-            color = Color.Gray,
-            fontSize = 11.sp,
-            modifier = Modifier.padding(14.dp)
-        )
+            if (playerError.isNotBlank()) {
+                Text(
+                    playerError,
+                    color = RN_RED,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+
+            if (busy && ended) {
+                LinearProgressIndicator(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp),
+                    color = RN_RED
+                )
+
+                Text(
+                    "Finding the next playable title…",
+                    color = Color.LightGray,
+                    fontSize = 12.sp
+                )
+            }
+
+            if (nextPlayback != null && ended) {
+                Spacer(Modifier.height(12.dp))
+
+                Text(
+                    if (nextPlayback.item.type == "series") {
+                        "Up Next: ${nextPlayback.item.name} — S${nextPlayback.season} E${nextPlayback.episode}"
+                    } else {
+                        "Up Next: ${nextPlayback.item.name}"
+                    },
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+
+                if (autoplayEnabled && countdownActive) {
+                    Text(
+                        "Playing in $countdown seconds",
+                        color = RN_RED,
+                        fontSize = 13.sp
+                    )
+                } else {
+                    Text(
+                        "Autoplay is off.",
+                        color = Color.LightGray,
+                        fontSize = 12.sp
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            countdownActive = false
+                            onPlayNext()
+                        },
+                        modifier = Modifier.weight(1f),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = RN_RED
+                        )
+                    ) {
+                        Icon(Icons.Default.PlayArrow, null)
+                        Text(" Play Next")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            countdownActive = false
+                            onCancelNext()
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Cancel")
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Autoplay",
+                    color = Color.White,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Switch(
+                    checked = autoplayEnabled,
+                    onCheckedChange = {
+                        countdownActive = false
+                        onAutoplayChange(it)
+                    },
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = RN_RED
+                    )
+                )
+            }
+        }
     }
 }
-
