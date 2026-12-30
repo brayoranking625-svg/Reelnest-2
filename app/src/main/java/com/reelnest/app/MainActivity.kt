@@ -1116,12 +1116,15 @@ private fun HomePage(
             }
         }
 
-        when {
-            loading -> {
-                Box(
-                    Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
+         Box(
+            modifier = Modifier.weight(1f)
+        ) {
+            when {
+                loading -> {
+                    Box(
+                        Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(color = RN_RED)
                         Spacer(Modifier.height(12.dp))
