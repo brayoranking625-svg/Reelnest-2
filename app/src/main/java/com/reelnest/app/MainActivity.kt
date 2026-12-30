@@ -1275,8 +1275,8 @@ private fun HomePage(
                     Spacer(Modifier.height(90.dp))
                 }
             }
-        }
-
+        } 
+         }  
         NavigationBar(
             containerColor = Color(0xFF19191F),
             modifier = Modifier.fillMaxWidth()
