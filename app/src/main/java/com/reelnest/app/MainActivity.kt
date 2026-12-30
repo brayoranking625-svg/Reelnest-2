@@ -65,6 +65,41 @@ data class AddonInfo(
 
 data class StreamInfo(val addon: String, val title: String, val url: String)
 
+data class SeasonInfo(val number: Int, val name: String, val episodeCount: Int)
+data class EpisodeInfo(val number: Int, val name: String, val overview: String, val still: String, val rating: String)
+
+private suspend fun loadSeasons(item: CatalogItem): List<SeasonInfo> {
+    if (item.type != "series") return emptyList()
+    val json = requestJson(tmdbAddress("/tv/${item.id}"))
+    val seasons = json.optJSONArray("seasons") ?: JSONArray()
+    return (0 until seasons.length()).mapNotNull { index ->
+        val season = seasons.optJSONObject(index) ?: return@mapNotNull null
+        val number = season.optInt("season_number", -1)
+        if (number < 0) null else SeasonInfo(
+            number,
+            season.optString("name", "Season $number"),
+            season.optInt("episode_count", 0)
+        )
+    }.filter { it.number > 0 }
+}
+
+private suspend fun loadEpisodes(item: CatalogItem, seasonNumber: Int): List<EpisodeInfo> {
+    val json = requestJson(tmdbAddress("/tv/${item.id}/season/$seasonNumber"))
+    val episodes = json.optJSONArray("episodes") ?: JSONArray()
+    return (0 until episodes.length()).mapNotNull { index ->
+        val episode = episodes.optJSONObject(index) ?: return@mapNotNull null
+        val stillPath = episode.optString("still_path")
+        val rating = episode.optDouble("vote_average", 0.0)
+        EpisodeInfo(
+            episode.optInt("episode_number"),
+            episode.optString("name", "Episode ${index + 1}"),
+            episode.optString("overview"),
+            if (stillPath.isBlank() || stillPath == "null") "" else IMAGE_BASE + stillPath,
+            if (rating > 0) String.format("%.1f", rating) else ""
+        )
+    }
+}
+
 private fun encodeText(value: String): String =
     URLEncoder.encode(value, "UTF-8")
 
@@ -558,6 +593,7 @@ private fun SearchPage(onSelect: (CatalogItem) -> Unit) {
     var query by remember { mutableStateOf("") }
     var year by remember { mutableStateOf("") }
     var type by remember { mutableStateOf("All") }
+    var minimumRating by remember { mutableStateOf("0") }
     var results by remember { mutableStateOf(emptyList<CatalogItem>()) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
@@ -596,6 +632,20 @@ private fun SearchPage(onSelect: (CatalogItem) -> Unit) {
             singleLine = true,
             colors = OutlinedTextFieldDefaults.colors(focusedTextColor = Color.White, unfocusedTextColor = Color.White, focusedBorderColor = RN_RED)
         )
+        Text("Minimum rating", color = Color.LightGray, fontSize = 12.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("0", "5", "6", "7", "8").forEach { score ->
+                FilterChip(
+                    selected = minimumRating == score,
+                    onClick = { minimumRating = score },
+                    label = { Text(if (score == "0") "Any" else "$score+") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = RN_RED,
+                        selectedLabelColor = Color.White
+                    )
+                )
+            }
+        }
         Button(
             onClick = {
                 scope.launch {
@@ -603,11 +653,13 @@ private fun SearchPage(onSelect: (CatalogItem) -> Unit) {
                     error = ""
                     try {
                         val found = searchCatalog(query, year)
-                        results = when (type) {
+                        val typed = when (type) {
                             "Movies" -> found.filter { it.type == "movie" }
                             "Series" -> found.filter { it.type == "series" }
                             else -> found
                         }
+                        val floor = minimumRating.toDoubleOrNull() ?: 0.0
+                        results = typed.filter { (it.rating.toDoubleOrNull() ?: 0.0) >= floor }
                     } catch (e: Exception) {
                         error = e.message ?: "Search failed."
                         results = emptyList()
@@ -696,10 +748,31 @@ private fun DetailPage(
 ) {
     var details by remember(item.id, item.type) { mutableStateOf(item) }
     var loadingDetails by remember(item.id, item.type) { mutableStateOf(true) }
+    var seasons by remember(item.id, item.type) { mutableStateOf(emptyList<SeasonInfo>()) }
+    var selectedSeason by remember(item.id, item.type) { mutableIntStateOf(1) }
+    var episodes by remember(item.id, item.type) { mutableStateOf(emptyList<EpisodeInfo>()) }
+    var loadingEpisodes by remember(item.id, item.type) { mutableStateOf(false) }
+
     LaunchedEffect(item.id, item.type) {
         loadingDetails = true
-        try { details = loadDetails(item) } catch (_: Exception) { details = item }
+        try {
+            details = loadDetails(item)
+            if (item.type == "series") {
+                seasons = loadSeasons(item)
+                selectedSeason = seasons.firstOrNull()?.number ?: 1
+            }
+        } catch (_: Exception) {
+            details = item
+        }
         loadingDetails = false
+    }
+
+    LaunchedEffect(item.id, selectedSeason, seasons) {
+        if (item.type == "series" && seasons.isNotEmpty()) {
+            loadingEpisodes = true
+            try { episodes = loadEpisodes(item, selectedSeason) } catch (_: Exception) { episodes = emptyList() }
+            loadingEpisodes = false
+        }
     }
     LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
@@ -741,6 +814,61 @@ private fun DetailPage(
                 Spacer(Modifier.height(14.dp))
                 Text("Overview", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
                 Text(details.overview.ifBlank { "No description available." }, color = Color.LightGray, fontSize = 13.sp)
+            }
+        }
+        if (item.type == "series" && seasons.isNotEmpty()) {
+            item {
+                Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp)) {
+                    Text("Seasons & Episodes", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        seasons.forEach { season ->
+                            FilterChip(
+                                selected = selectedSeason == season.number,
+                                onClick = { selectedSeason = season.number },
+                                label = { Text(season.name) },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = RN_RED,
+                                    selectedLabelColor = Color.White
+                                )
+                            )
+                        }
+                    }
+                    if (loadingEpisodes) {
+                        LinearProgressIndicator(Modifier.fillMaxWidth(), color = RN_RED)
+                    } else if (episodes.isEmpty()) {
+                        Text("No episode information available.", color = Color.LightGray, fontSize = 12.sp)
+                    } else {
+                        episodes.forEach { episode ->
+                            Row(
+                                Modifier.fillMaxWidth().padding(vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (episode.still.isNotBlank()) {
+                                    AsyncImage(
+                                        model = episode.still,
+                                        contentDescription = episode.name,
+                                        modifier = Modifier.width(112.dp).height(68.dp).clip(RoundedCornerShape(8.dp)),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                } else {
+                                    Box(
+                                        Modifier.width(112.dp).height(68.dp).clip(RoundedCornerShape(8.dp)).background(RN_CARD),
+                                        contentAlignment = Alignment.Center
+                                    ) { Icon(Icons.Default.Movie, contentDescription = null, tint = Color.LightGray) }
+                                }
+                                Column(Modifier.weight(1f).padding(start = 10.dp)) {
+                                    Text("E${episode.number} • ${episode.name}", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                    if (episode.rating.isNotBlank()) Text("★ ${episode.rating}", color = RN_RED, fontSize = 11.sp)
+                                    Text(episode.overview.ifBlank { "No episode description." }, color = Color.LightGray, fontSize = 10.sp, maxLines = 2)
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         if (details.cast.isNotEmpty()) {
@@ -846,7 +974,7 @@ private fun SettingsPage() {
             colors = ButtonDefaults.buttonColors(containerColor = RN_RED)) { Text("Save Client ID") }
         Spacer(Modifier.height(24.dp))
         Text("About ReelNest", color = Color.White, fontSize = 19.sp, fontWeight = FontWeight.Bold)
-        Text("ReelNest • Version 1.6.0", color = Color.LightGray, fontSize = 12.sp)
+        Text("ReelNest • Version 1.8.0", color = Color.LightGray, fontSize = 12.sp)
         Text("Discover movies and series, manage your library, install compatible add-ons and play available streams.", color = Color.LightGray, fontSize = 12.sp)
     }
 }
@@ -878,7 +1006,29 @@ private fun PlayerPage(stream: StreamInfo, onBack: () -> Unit) {
             factory = { viewContext -> PlayerView(viewContext).apply { this.player = player; useController = true } },
             modifier = Modifier.fillMaxWidth().weight(1f)
         )
-        Text("Audio and subtitle choices depend on the stream.", color = Color.LightGray, fontSize = 11.sp,
-            modifier = Modifier.padding(12.dp))
+        var playbackSpeed by remember { mutableFloatStateOf(1f) }
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Speed", color = Color.LightGray, fontSize = 12.sp)
+            listOf(0.75f, 1f, 1.25f, 1.5f, 2f).forEach { speed ->
+                FilterChip(
+                    selected = playbackSpeed == speed,
+                    onClick = {
+                        playbackSpeed = speed
+                        player.setPlaybackSpeed(speed)
+                    },
+                    label = { Text("${speed}x") },
+                    colors = FilterChipDefaults.filterChipColors(
+                        selectedContainerColor = RN_RED,
+                        selectedLabelColor = Color.White
+                    )
+                )
+            }
+        }
+        Text("Audio and subtitle choices depend on the stream source.", color = Color.LightGray, fontSize = 11.sp,
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp))
     }
 }
