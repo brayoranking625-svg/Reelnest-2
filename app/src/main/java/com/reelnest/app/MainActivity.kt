@@ -886,6 +886,8 @@ private fun ReelNestApp() {
                     isSaved = myList.any {
                         it.id == item.id && it.type == item.type
                     },
+                    busy = busy,
+                   status = status,
                     onBack = { selected = "Home" },
                     onToggleSaved = { toggleList(item) },
                     onPlay = { season, episode ->
@@ -1532,6 +1534,8 @@ private fun SearchPage(
 private fun DetailPage(
     item: CatalogItem,
     isSaved: Boolean,
+    busy: Boolean,
+    status: String,
     onBack: () -> Unit,
     onToggleSaved: () -> Unit,
     onPlay: (Int, Int) -> Unit
@@ -1651,13 +1655,23 @@ private fun DetailPage(
 
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
-                    onClick = { onPlay(1, 1) },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = RN_RED
-                    )
-                ) {
-                    Icon(Icons.Default.PlayArrow, null)
-                    Text(" Play")
+    onClick = { onPlay(1, 1) },
+    enabled = !busy,
+    colors = ButtonDefaults.buttonColors(
+        containerColor = RN_RED
+    )
+) {
+    if (busy) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(18.dp),
+            color = Color.White,
+            strokeWidth = 2.dp
+        )
+        Text(" Finding streams…")
+    } else {
+        Icon(Icons.Default.PlayArrow, null)
+        Text(" Play")
+    }
                 }
 
                 OutlinedButton(onClick = onToggleSaved) {
@@ -1668,6 +1682,14 @@ private fun DetailPage(
                     Text(if (isSaved) " Saved" else " My List")
                 }
             }
+                        if (status.isNotBlank()) {
+                Text(
+                    status,
+                    color = RN_RED,
+                    fontSize = 13.sp,
+                    modifier = Modifier.padding(top = 10.dp)
+                )
+                        }
 
             if (details.trailer.isNotBlank()) {
     OutlinedButton(
