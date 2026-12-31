@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "180072520791",
+    "project_id": "reelnest-75bd6",
+    "storage_bucket": "reelnest-75bd6.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:180072520791:android:75bc149186d9a0752c9712",
+        "android_client_info": {
+          "package_name": "Com.reelnest.app"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDvQJKi3dP6C3fJjOjr8KmOZfeTHxGkI8g"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
