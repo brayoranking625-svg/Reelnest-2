@@ -2818,13 +2818,57 @@ private fun ReelNestStreamDialog(
     )
 }
 
+private data class ReelTheme(
+    val name: String,
+    val background: Color,
+    val card: Color,
+    val accent: Color
+)
+
+private val reelThemes = listOf(
+    ReelTheme(
+        "AMOLED Black",
+        Color.Black,
+        Color(0xFF171717),
+        Color(0xFF00C853)
+    ),
+    ReelTheme(
+        "Charcoal Dark",
+        Color(0xFF101014),
+        Color(0xFF24242D),
+        RN_RED
+    ),
+    ReelTheme(
+        "Light",
+        Color(0xFFF3F3F3),
+        Color.White,
+        Color(0xFF1565C0)
+    )
+)
+private val accentOptions = listOf(
+    "Green" to Color(0xFF00C853),
+    "Black" to Color(0xFF212121),
+    "Blue" to Color(0xFF1976D2),
+    "Yellow" to Color(0xFFFFC107),
+    "Brown" to Color(0xFF795548),
+    "Red" to Color(0xFFE50935)
+)
+
 private enum class ReelNestPage {
     HOME,
+    DISCOVER,
+    MOVIES,
+    SERIES,
     SEARCH,
     ANIME,
     FRANCHISES,
-    ADDONS
+    MY_LIST,
+    HISTORY,
+    ADDONS,
+    SETTINGS
 }
+
+
 
 class MainActivity : ComponentActivity() {
 
