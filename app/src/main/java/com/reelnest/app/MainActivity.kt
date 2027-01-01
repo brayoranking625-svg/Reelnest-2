@@ -2461,7 +2461,202 @@ private suspend fun playEpicFantasySound() =
             }
         }
     }
+    
+@Composable
+private fun ReelNestBrowsePage(
+    page: ReelNestPage,
+    onItemClick: (CatalogItem) -> Unit
+) {
+    var trending by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
 
+    var popular by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var topRated by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var loading by remember {
+        mutableStateOf(true)
+    }
+
+    val pageTitle = when (page) {
+        ReelNestPage.DISCOVER -> "Discover"
+        ReelNestPage.MOVIES -> "Movies"
+        ReelNestPage.SERIES -> "Series"
+        else -> "Browse"
+    }
+
+    LaunchedEffect(page) {
+        loading = true
+        trending = emptyList()
+        popular = emptyList()
+        topRated = emptyList()
+
+        try {
+            coroutineScope {
+                when (page) {
+                    ReelNestPage.DISCOVER -> {
+                        val trendingTask = async {
+                            tmdbList(
+                                "/trending/all/week",
+                                "&include_adult=false",
+                                "movie"
+                            )
+                        }
+
+                        val moviesTask = async {
+                            tmdbList(
+                                "/movie/popular",
+                                "&include_adult=false",
+                                "movie"
+                            )
+                        }
+
+                        val seriesTask = async {
+                            tmdbList(
+                                "/tv/popular",
+                                "&include_adult=false",
+                                "tv"
+                            )
+                        }
+
+                        trending = trendingTask.await()
+                        popular = moviesTask.await()
+                        topRated = seriesTask.await()
+                    }
+
+                    ReelNestPage.MOVIES -> {
+                        val popularTask = async {
+                            tmdbList(
+                                "/movie/popular",
+                                "&include_adult=false",
+                                "movie"
+                            )
+                        }
+
+                        val ratedTask = async {
+                            tmdbList(
+                                "/movie/top_rated",
+                                "&include_adult=false",
+                                "movie"
+                            )
+                        }
+
+                        popular = popularTask.await()
+                        topRated = ratedTask.await()
+                    }
+
+                    ReelNestPage.SERIES -> {
+                        val popularTask = async {
+                            tmdbList(
+                                "/tv/popular",
+                                "&include_adult=false",
+                                "tv"
+                            )
+                        }
+
+                        val ratedTask = async {
+                            tmdbList(
+                                "/tv/top_rated",
+                                "&include_adult=false",
+                                "tv"
+                            )
+                        }
+
+                        popular = popularTask.await()
+                        topRated = ratedTask.await()
+                    }
+
+                    else -> Unit
+                }
+            }
+        } catch (_: Exception) {
+            // Keep the page usable if a catalogue request fails.
+        } finally {
+            loading = false
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        Text(
+            text = pageTitle,
+            color = RN_RED,
+            fontSize = 28.sp,
+            fontWeight = FontWeight.ExtraBold,
+            modifier = Modifier.padding(
+                horizontal = 18.dp,
+                vertical = 15.dp
+            )
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize()
+        ) {
+            if (page == ReelNestPage.DISCOVER) {
+                item {
+                    ReelNestContentRail(
+                        title = "Trending This Week",
+                        items = trending,
+                        loading = loading,
+                        onItemClick = onItemClick
+                    )
+                }
+
+                item {
+                    ReelNestContentRail(
+                        title = "Popular Movies",
+                        items = popular,
+                        loading = loading,
+                        onItemClick = onItemClick
+                    )
+                }
+
+                item {
+                    ReelNestContentRail(
+                        title = "Popular Series",
+                        items = topRated,
+                        loading = loading,
+                        onItemClick = onItemClick
+                    )
+                }
+            } else {
+                item {
+                    ReelNestContentRail(
+                        title = if (page == ReelNestPage.MOVIES) {
+                            "Popular Movies"
+                        } else {
+                            "Popular Series"
+                        },
+                        items = popular,
+                        loading = loading,
+                        onItemClick = onItemClick
+                    )
+                }
+
+                item {
+                    ReelNestContentRail(
+                        title = if (page == ReelNestPage.MOVIES) {
+                            "Top Rated Movies"
+                        } else {
+                            "Top Rated Series"
+                        },
+                        items = topRated,
+                        loading = loading,
+                        onItemClick = onItemClick
+                    )
+                }
+            }
+        }
+    }
+}
 @Composable
 private fun ReelNestHomePage(
     onItemClick: (CatalogItem) -> Unit
@@ -3229,8 +3424,16 @@ private fun ReelNestApp() {
                                 onItemClick = ::selectContent
                             )
                         }
+ReelNestPage.DISCOVER,
+ReelNestPage.MOVIES,
+ReelNestPage.SERIES -> {
+ReelNestBrowsePage(
+page = currentPage,
+onItemClick = ::selectContent
+    )
+}
 
-                        ReelNestPage.SEARCH -> {
+                            ReelNestPage.SEARCH -> {
                             ReelNestSearchPage(
                                 onItemClick = ::selectContent
                             )
