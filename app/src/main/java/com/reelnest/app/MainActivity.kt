@@ -3323,6 +3323,11 @@ private fun ReelNestApp() {
                                 }
                             )
                         }
+                           else -> {
+                            ReelNestHomePage(
+                                onItemClick = ::selectContent
+                            )
+                        }
                     }
                 }
             }
