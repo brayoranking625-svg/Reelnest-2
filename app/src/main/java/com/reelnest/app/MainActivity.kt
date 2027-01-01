@@ -3783,28 +3783,7 @@ when (currentPage) {
         ReelNestAppearancePage(
             selectedTheme = selectedTheme,
             selectedAccent = selectedAccent,
-            onThemeSelected = {
-                selectedTheme = it
-            },
-            onAccentSelected = {
-                selectedAccent = it
-            }
-        )
-    }
 
-    ReelNestPage.MY_LIST,
-    ReelNestPage.HISTORY -> {
-        ReelNestHomePage(
-            onItemClick = ::selectContent
-        )
-    }
-}
-
-
-                }
-            }
-        }
-    }
 
     if (showStreamDialog) {
         ReelNestStreamDialog(
