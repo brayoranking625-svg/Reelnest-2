@@ -3693,48 +3693,114 @@ onItemClick = ::selectContent
                                 },
                                 onRefresh = { addon ->
                                     scope.launch {
-                                        addonBusy = true
-                                        addonStatus =
-                                            "Refreshing ${addon.name}..."
+                                        
+when (currentPage) {
+    ReelNestPage.HOME -> {
+        ReelNestHomePage(
+            onItemClick = ::selectContent
+        )
+    }
 
-                                        try {
-                                            refreshAddon(
-                                                context,
-                                                addon
-                                            )
+    ReelNestPage.DISCOVER,
+    ReelNestPage.MOVIES,
+    ReelNestPage.SERIES -> {
+        ReelNestBrowsePage(
+            page = currentPage,
+            onItemClick = ::selectContent
+        )
+    }
 
-                                            updateAddonList()
+    ReelNestPage.SEARCH -> {
+        ReelNestSearchPage(
+            onItemClick = ::selectContent
+        )
+    }
 
-                                            addonStatus =
-                                                "${addon.name} refreshed."
-                                        } catch (error: Exception) {
-                                            addonStatus =
-                                                error.message
-                                                    ?: "Refresh failed."
-                                        } finally {
-                                            addonBusy = false
-                                        }
-                                    }
-                                }
-                            )
-                            ReelNestPage.SETTINGS -> {
-    ReelNestAppearancePage(
-        selectedTheme = selectedTheme,
-        selectedAccent = selectedAccent,
-        onThemeSelected = {
-            selectedTheme = it
-        },
-        onAccentSelected = {
-            selectedAccent = it
-        }
-    )
-                            }
-                           else -> {
-                            ReelNestHomePage(
-                                onItemClick = ::selectContent
-                            )
-                        }
+    ReelNestPage.ANIME -> {
+        ReelNestAnimePage(
+            onItemClick = ::selectContent
+        )
+    }
+
+    ReelNestPage.FRANCHISES -> {
+        ReelNestFranchisePage(
+            onItemClick = ::selectContent
+        )
+    }
+
+    ReelNestPage.ADDONS -> {
+        AddonsPage(
+            addons = addons,
+            busy = addonBusy,
+            status = addonStatus,
+            onInstall = { url ->
+                scope.launch {
+                    addonBusy = true
+                    addonStatus = "Installing add-on..."
+
+                    try {
+                        val addon = installAddon(context, url)
+                        updateAddonList()
+                        addonStatus = "${addon.name} installed successfully."
+                    } catch (error: Exception) {
+                        addonStatus = error.message
+                            ?: "Installation failed."
+                    } finally {
+                        addonBusy = false
                     }
+                }
+            },
+            onRemove = { addon ->
+                removeAddon(context, addon.id)
+                updateAddonList()
+                addonStatus = "${addon.name} removed."
+            },
+            onToggle = { addon, enabled ->
+                updateAddonEnabled(context, addon.id, enabled)
+                updateAddonList()
+            },
+            onRefresh = { addon ->
+                scope.launch {
+                    addonBusy = true
+                    addonStatus = "Refreshing ${addon.name}..."
+
+                    try {
+                        refreshAddon(context, addon)
+                        updateAddonList()
+                        addonStatus = "${addon.name} refreshed."
+                    } catch (error: Exception) {
+                        addonStatus = error.message
+                            ?: "Refresh failed."
+                    } finally {
+                        addonBusy = false
+                    }
+                }
+            }
+        )
+    }
+
+    ReelNestPage.SETTINGS -> {
+        ReelNestAppearancePage(
+            selectedTheme = selectedTheme,
+            selectedAccent = selectedAccent,
+            onThemeSelected = {
+                selectedTheme = it
+            },
+            onAccentSelected = {
+                selectedAccent = it
+            }
+        )
+    }
+
+    ReelNestPage.MY_LIST,
+    ReelNestPage.HISTORY -> {
+        ReelNestHomePage(
+            onItemClick = ::selectContent
+        )
+    }
+}
+
+
                 }
             }
         }
