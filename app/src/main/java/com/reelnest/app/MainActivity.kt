@@ -15,6 +15,7 @@ import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -897,29 +898,23 @@ private fun parseStremioStreams(
             "name",
             addonName
         )
-
-        val title = safeString(
+                val title = safeString(
             item,
             "title",
-            name
+            safeString(item, "description", "Available stream")
         )
 
-        val directUrl = safeString(item, "url")
-        var externalUrl = safeString(item, "externalUrl")
-        val ytId = safeString(item, "ytId")
+        val url = safeString(item, "url")
+        val externalUrl = safeString(item, "externalUrl")
         val infoHash = safeString(item, "infoHash")
+        val fileIdx = item.optInt("fileIdx", -1)
 
-        val behaviorHints = item.optJSONObject(
-            "behaviorHints"
-        )
-
-        val headers = behaviorHints?.optJSONObject(
-            "proxyHeaders"
-        )?.optJSONObject("request")
+        val behaviorHints = item.optJSONObject("behaviorHints")
 
         val mimeType = safeString(
             item,
-            "mimeType"
+            "mimeType",
+            safeString(behaviorHints ?: JSONObject(), "mimeType")
         )
 
         val subtitles = mutableListOf<SubtitleInfo>()
@@ -930,11 +925,7 @@ private fun parseStremioStreams(
                 val subtitle = subtitleArray.optJSONObject(j)
                     ?: continue
 
-                val subtitleUrl = safeString(
-                    subtitle,
-                    "url"
-                )
-
+                val subtitleUrl = safeString(subtitle, "url")
                 if (subtitleUrl.isBlank()) continue
 
                 subtitles.add(
@@ -947,53 +938,47 @@ private fun parseStremioStreams(
                         url = subtitleUrl,
                         language = safeString(
                             subtitle,
-                            "lang"
+                            "lang",
+                            safeString(subtitle, "language")
                         ),
                         label = safeString(
                             subtitle,
                             "label",
-                            safeString(subtitle, "lang")
+                            safeString(subtitle, "name")
                         )
                     )
                 )
             }
         }
 
-        val streamUrl: String
-        val kind: String
-
-        when {
-            directUrl.startsWith("https://", true) ||
-                directUrl.startsWith("http://", true) -> {
-                streamUrl = directUrl
-                kind = "direct"
-            }
-
-            externalUrl.isNotBlank() -> {
-                streamUrl = ""
-                kind = "external"
-            }
-
-            ytId.isNotBlank() -> {
-    streamUrl = ""
-    externalUrl = "https://www.youtube.com/watch?v=$ytId"
-    kind = "youtube"
-            }
-
+        val streamUrl = when {
+            url.isNotBlank() -> url
             infoHash.isNotBlank() -> {
-                streamUrl = ""
-                kind = "torrent"
-            }
+                val index = if (fileIdx >= 0) {
+                    "&fileIdx=$fileIdx"
+                } else {
+                    ""
+                }
 
-            else -> continue
+                "magnet:?xt=urn:btih:$infoHash$index"
+            }
+            else -> ""
+        }
+
+        if (streamUrl.isBlank() && externalUrl.isBlank()) {
+            continue
         }
 
         streams.add(
             StreamInfo(
-                addon = name,
+                addon = addonName,
                 title = title,
                 url = streamUrl,
-                kind = kind,
+                kind = safeString(
+                    item,
+                    "type",
+                    "direct"
+                ),
                 externalUrl = externalUrl,
                 mimeType = mimeType,
                 behaviorHints = behaviorHints,
@@ -1005,566 +990,641 @@ private fun parseStremioStreams(
     return streams
 }
 
-private suspend fun findStreams(
-    addons: List<AddonInfo>,
-    item: CatalogItem,
-    season: Int = 1,
-    episode: Int = 1
-): List<StreamInfo> = withContext(Dispatchers.IO) {
-    val imdbId = item.imdbId.ifBlank {
-    resolveImdbId(item)
-    }
-
-    if (imdbId.isBlank()) {
-        return@withContext emptyList()
-    }
-
-    val mediaType = if (item.type == "tv") {
-        "series"
-    } else {
-        "movie"
-    }
-
-    val contentId = if (mediaType == "series") {
-        "$imdbId:$season:$episode"
-    } else {
-        imdbId
-    }
-
-    val streams = mutableListOf<StreamInfo>()
-
-    addons.filter { it.enabled }.forEach { addon ->
-        try {
-            val manifest = readAddonManifest(addon)
-
-            if (
-                manifest.types.isNotEmpty() &&
-                !manifest.types.contains(item.type) &&
-                !manifest.types.contains(mediaType)
-            ) {
-                return@forEach
-            }
-
-            if (
-                manifest.resources.isNotEmpty() &&
-                !manifest.resources.contains("stream")
-            ) {
-                return@forEach
-            }
-
-            val address = buildAddonEndpoint(
-                addon,
-                "stream",
-                mediaType,
-                contentId
-            )
-
-            val response = requestJson(address)
-
-            streams.addAll(
-                parseStremioStreams(
-                    response,
-                    manifest.name
-                )
-            )
-        } catch (_: Exception) {
-            // An unavailable add-on must not stop other add-ons.
-        }
-    }
-
-    streams.distinctBy {
-        "${it.addon}|${it.title}|${it.url}|${it.externalUrl}"
-    }
-}
-
-private fun streamDescription(
-    stream: StreamInfo
-): String {
-    return when (stream.kind) {
-        "direct" -> "Direct video stream"
-        "external" -> "Open using an external app"
-        "youtube" -> "YouTube video"
-        "torrent" -> "Torrent stream — engine required"
-        else -> "Unsupported stream type"
-    }
-}
-
-private fun canPlayDirectly(
-    stream: StreamInfo
-): Boolean {
-    return stream.kind == "direct" &&
-        (
-            stream.url.startsWith("https://", true) ||
-                stream.url.startsWith("http://", true)
-        )
-}
-
-private fun openExternalStream(
-    context: Context,
-    stream: StreamInfo
-): Boolean {
-    val target = when (stream.kind) {
-        "external" -> stream.externalUrl
-        "youtube" -> {
-            "https://www.youtube.com/watch?v=${stream.title}"
-        }
-        else -> return false
-    }
-
-    if (target.isBlank()) return false
-
-    return try {
-        val intent = Intent(
-            Intent.ACTION_VIEW,
-            Uri.parse(target)
-        )
-
-        context.startActivity(intent)
-        true
-    } catch (_: Exception) {
-        false
-    }
-}
-
-private suspend fun resolveImdbId(
-    item: CatalogItem
-): String = withContext(Dispatchers.IO) {
-    if (item.id.startsWith("tt")) {
-        return@withContext item.id
-    }
-
-    try {
-        val endpoint = if (item.type == "tv") {
-            "/tv/${item.id}/external_ids"
-        } else {
-            "/movie/${item.id}/external_ids"
-        }
-
-        val response = requestJson(
-            tmdbAddress(endpoint)
-        )
-
-        safeString(response, "imdb_id")
-    } catch (_: Exception) {
-        ""
-    }
-}
-
-private suspend fun loadStremioSubtitles(
+private suspend fun discoverAddonStreams(
     addon: AddonInfo,
     mediaType: String,
-    imdbId: String
-): List<SubtitleInfo> = withContext(Dispatchers.IO) {
+    contentId: String
+): List<StreamInfo> = withContext(Dispatchers.IO) {
+    if (!addon.enabled) return@withContext emptyList()
+
     try {
         val manifest = readAddonManifest(addon)
 
         if (
             manifest.resources.isNotEmpty() &&
-            !manifest.resources.contains("subtitles")
+            "stream" !in manifest.resources
         ) {
             return@withContext emptyList()
         }
 
-        val address = buildAddonEndpoint(
-            addon,
-            "subtitles",
-            mediaType,
-            imdbId
-        )
-
-        val response = requestJson(address)
-        val array = response.optJSONArray("subtitles")
-            ?: return@withContext emptyList()
-
-        val result = mutableListOf<SubtitleInfo>()
-
-        for (i in 0 until array.length()) {
-            val subtitle = array.optJSONObject(i) ?: continue
-            val url = safeString(subtitle, "url")
-
-            if (
-                !url.startsWith("https://", true) &&
-                !url.startsWith("http://", true)
-            ) {
-                continue
-            }
-
-            result.add(
-                SubtitleInfo(
-                    id = safeString(
-                        subtitle,
-                        "id",
-                        "subtitle_$i"
-                    ),
-                    url = url,
-                    language = safeString(
-                        subtitle,
-                        "lang"
-                    ),
-                    label = safeString(
-                        subtitle,
-                        "label",
-                        safeString(subtitle, "lang", "Subtitle")
-                    )
-                )
-            )
+        val type = when (mediaType.lowercase()) {
+            "series", "tv" -> "series"
+            else -> "movie"
         }
 
-        result
+        if (
+            manifest.types.isNotEmpty() &&
+            type !in manifest.types
+        ) {
+            return@withContext emptyList()
+        }
+
+        val endpoint = buildAddonEndpoint(
+            addon,
+            "stream",
+            type,
+            contentId
+        )
+
+        val response = requestJson(endpoint)
+
+        parseStremioStreams(
+            response,
+            manifest.name
+        )
     } catch (_: Exception) {
         emptyList()
     }
 }
 
-private suspend fun collectAddonSubtitles(
-    addons: List<AddonInfo>,
-    item: CatalogItem,
-    season: Int = 1,
-    episode: Int = 1
-): List<SubtitleInfo> = withContext(Dispatchers.IO) {
-    val imdbId = item.imdbId.ifBlank {
-        resolveImdbId(item)
+private suspend fun discoverAllStreams(
+    context: Context,
+    mediaType: String,
+    contentId: String
+): List<StreamInfo> = withContext(Dispatchers.IO) {
+    val addons = loadAddons(context).filter {
+        it.enabled
     }
 
-    if (imdbId.isBlank()) {
-        return@withContext emptyList()
-    }
+    val results = mutableListOf<StreamInfo>()
 
-    val mediaType = if (item.type == "tv") {
-        "series"
-    } else {
-        "movie"
-    }
-
-    val contentId = if (mediaType == "series") {
-        "$imdbId:$season:$episode"
-    } else {
-        imdbId
-    }
-
-    val results = mutableListOf<SubtitleInfo>()
-
-    addons.filter { it.enabled }.forEach { addon ->
+    for (addon in addons) {
         try {
             results.addAll(
-                loadStremioSubtitles(
+                discoverAddonStreams(
                     addon,
                     mediaType,
                     contentId
                 )
             )
         } catch (_: Exception) {
-            // Continue with other subtitle providers.
+            // One unavailable add-on must not stop others.
         }
     }
 
     results.distinctBy {
-        it.url
+        it.url.ifBlank { it.externalUrl }
     }
 }
 
-private fun subtitleLanguageName(
-    code: String
-): String {
-    return when (code.lowercase()) {
-        "en" -> "English"
-        "sw" -> "Swahili"
-        "fr" -> "French"
-        "es" -> "Spanish"
-        "de" -> "German"
-        "it" -> "Italian"
-        "pt" -> "Portuguese"
-        "ja" -> "Japanese"
-        "ko" -> "Korean"
-        "zh" -> "Chinese"
-        "ar" -> "Arabic"
-        "ru" -> "Russian"
-        "hi" -> "Hindi"
-        else -> code.ifBlank { "Unknown" }
+private fun saveMyList(
+    context: Context,
+    items: List<CatalogItem>
+) {
+    val array = JSONArray()
+
+    items.forEach { item ->
+        val json = JSONObject().apply {
+            put("id", item.id)
+            put("type", item.type)
+            put("name", item.name)
+            put("year", item.year)
+            put("poster", item.poster)
+            put("backdrop", item.backdrop)
+            put("overview", item.overview)
+            put("rating", item.rating)
+            put("genres", JSONArray(item.genres))
+            put("imdbId", item.imdbId)
+        }
+
+        array.put(json)
+    }
+
+    preferences(context)
+        .edit()
+        .putString("my_list", array.toString())
+        .apply()
+}
+
+private fun loadMyList(
+    context: Context
+): List<CatalogItem> {
+    val raw = preferences(context)
+        .getString("my_list", null)
+        ?: return emptyList()
+
+    return try {
+        val array = JSONArray(raw)
+        val items = mutableListOf<CatalogItem>()
+
+        for (i in 0 until array.length()) {
+            val json = array.optJSONObject(i) ?: continue
+
+            val genres = mutableListOf<String>()
+            val genreArray = json.optJSONArray("genres")
+
+            if (genreArray != null) {
+                for (j in 0 until genreArray.length()) {
+                    genres.add(genreArray.optString(j))
+                }
+            }
+
+            items.add(
+                CatalogItem(
+                    id = safeString(json, "id"),
+                    type = safeString(json, "type", "movie"),
+                    name = safeString(json, "name"),
+                    year = safeString(json, "year"),
+                    poster = safeString(json, "poster"),
+                    backdrop = safeString(json, "backdrop"),
+                    overview = safeString(json, "overview"),
+                    rating = safeString(json, "rating"),
+                    genres = genres,
+                    imdbId = safeString(json, "imdbId")
+                )
+            )
+        }
+
+        items
+    } catch (_: Exception) {
+        emptyList()
     }
 }
 
-private fun combineSubtitles(
-    first: List<SubtitleInfo>,
-    second: List<SubtitleInfo>
-): List<SubtitleInfo> {
-    return (first + second)
-        .distinctBy { it.url }
-}
-
-private fun streamRequiresExternalApp(
-    stream: StreamInfo
+private fun addToMyList(
+    context: Context,
+    item: CatalogItem
 ): Boolean {
-    return stream.kind == "external" ||
-        stream.kind == "youtube"
+    val current = loadMyList(context).toMutableList()
+
+    val alreadySaved = current.any {
+        it.id == item.id && it.type == item.type
+    }
+
+    if (alreadySaved) {
+        current.removeAll {
+            it.id == item.id && it.type == item.type
+        }
+    } else {
+        current.add(0, item)
+    }
+
+    saveMyList(context, current)
+    return !alreadySaved
 }
 
-private fun streamRequiresTorrentEngine(
-    stream: StreamInfo
+private fun isInMyList(
+    context: Context,
+    item: CatalogItem
 ): Boolean {
-    return stream.kind == "torrent"
-}
-
-private fun streamStatusMessage(
-    stream: StreamInfo
-): String {
-    return when {
-        canPlayDirectly(stream) ->
-            "Ready for ReelNest player"
-
-        stream.kind == "youtube" ->
-            "Available to open in YouTube"
-
-        stream.kind == "external" ->
-            "Available through an external app"
-
-        stream.kind == "torrent" ->
-            "Torrent engine is not installed"
-
-        else ->
-            "This stream format is not supported"
+    return loadMyList(context).any {
+        it.id == item.id && it.type == item.type
     }
 }
 
-private data class FranchiseGroup(
-    val title: String,
-    val movieQuery: String,
-    val seriesQuery: String = ""
-)
+private fun saveWatchHistory(
+    context: Context,
+    item: CatalogItem,
+    season: Int = 0,
+    episode: Int = 0,
+    position: Long = 0L,
+    duration: Long = 0L
+) {
+    val history = loadWatchHistory(context).toMutableList()
 
-private val REELNEST_FRANCHISES = listOf(
-    FranchiseGroup(
-        "Marvel Universe",
-        "Marvel",
-        "Marvel"
-    ),
-    FranchiseGroup(
-        "Middle-earth",
-        "The Lord of the Rings",
-        "The Lord of the Rings"
-    ),
-    FranchiseGroup(
-        "The Chronicles of Narnia",
-        "The Chronicles of Narnia"
-    ),
-    FranchiseGroup(
-        "Harry Potter",
-        "Harry Potter"
-    ),
-    FranchiseGroup(
-        "DC Universe",
-        "DC Comics",
-        "DC Comics"
-    ),
-    FranchiseGroup(
-        "Star Wars",
-        "Star Wars",
-        "Star Wars"
-    ),
-    FranchiseGroup(
-        "Jurassic Park",
-        "Jurassic Park"
+    history.removeAll {
+        it.item.id == item.id &&
+            it.item.type == item.type &&
+            it.season == season &&
+            it.episode == episode
+    }
+
+    history.add(
+        0,
+        WatchHistoryEntry(
+            item = item,
+            season = season,
+            episode = episode,
+            position = position,
+            duration = duration,
+            watchedAt = System.currentTimeMillis()
+        )
     )
+
+    val limited = history.take(100)
+    val array = JSONArray()
+
+    limited.forEach { entry ->
+        val json = JSONObject().apply {
+            put("id", entry.item.id)
+            put("type", entry.item.type)
+            put("name", entry.item.name)
+            put("year", entry.item.year)
+            put("poster", entry.item.poster)
+            put("backdrop", entry.item.backdrop)
+            put("overview", entry.item.overview)
+            put("rating", entry.item.rating)
+            put("season", entry.season)
+            put("episode", entry.episode)
+            put("position", entry.position)
+            put("duration", entry.duration)
+            put("watchedAt", entry.watchedAt)
+        }
+
+        array.put(json)
+    }
+
+    preferences(context)
+        .edit()
+        .putString("watch_history", array.toString())
+        .apply()
+}
+
+private data class WatchHistoryEntry(
+    val item: CatalogItem,
+    val season: Int,
+    val episode: Int,
+    val position: Long,
+    val duration: Long,
+    val watchedAt: Long
 )
+
+private fun loadWatchHistory(
+    context: Context
+): List<WatchHistoryEntry> {
+    val raw = preferences(context)
+        .getString("watch_history", null)
+        ?: return emptyList()
+
+    return try {
+        val array = JSONArray(raw)
+        val history = mutableListOf<WatchHistoryEntry>()
+
+        for (i in 0 until array.length()) {
+            val json = array.optJSONObject(i) ?: continue
+
+            val item = CatalogItem(
+                id = safeString(json, "id"),
+                type = safeString(json, "type", "movie"),
+                name = safeString(json, "name"),
+                year = safeString(json, "year"),
+                poster = safeString(json, "poster"),
+                backdrop = safeString(json, "backdrop"),
+                overview = safeString(json, "overview"),
+                rating = safeString(json, "rating")
+            )
+
+            history.add(
+                WatchHistoryEntry(
+                    item = item,
+                    season = json.optInt("season", 0),
+                    episode = json.optInt("episode", 0),
+                    position = json.optLong("position", 0L),
+                    duration = json.optLong("duration", 0L),
+                    watchedAt = json.optLong("watchedAt", 0L)
+                )
+            )
+        }
+
+        history.sortedByDescending {
+            it.watchedAt
+        }
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+private fun clearWatchHistory(context: Context) {
+    preferences(context)
+        .edit()
+        .remove("watch_history")
+        .apply()
+}
+
+private fun savePlaybackPosition(
+    context: Context,
+    item: CatalogItem,
+    position: Long,
+    duration: Long
+) {
+    val key = "playback_${item.type}_${item.id}"
+
+    preferences(context)
+        .edit()
+        .putLong("${key}_position", position)
+        .putLong("${key}_duration", duration)
+        .apply()
+}
+
+private fun getPlaybackPosition(
+    context: Context,
+    item: CatalogItem
+): Long {
+    val key = "playback_${item.type}_${item.id}"
+
+    return preferences(context)
+        .getLong("${key}_position", 0L)
+}
+
+private fun clearPlaybackPosition(
+    context: Context,
+    item: CatalogItem
+) {
+    val key = "playback_${item.type}_${item.id}"
+
+    preferences(context)
+        .edit()
+        .remove("${key}_position")
+        .remove("${key}_duration")
+        .apply()
+}
+@Composable
+private fun ReelNestBackground(
+    content: @Composable BoxScope.() -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK),
+        content = content
+    )
+}
 
 @Composable
-private fun ReelNestPosterCard(
+private fun ReelNestHeader(
+    title: String,
+    subtitle: String = "",
+    onBack: (() -> Unit)? = null,
+    actions: @Composable RowScope.() -> Unit = {}
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (onBack != null) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    Icons.Default.ArrowBack,
+                    contentDescription = "Back",
+                    tint = Color.White
+                )
+            }
+        }
+
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold
+            )
+
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    color = Color.LightGray,
+                    fontSize = 12.sp
+                )
+            }
+        }
+
+        Row(content = actions)
+    }
+}
+
+@Composable
+private fun ReelNestPoster(
     item: CatalogItem,
-    onClick: (CatalogItem) -> Unit
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
 ) {
     Column(
-        modifier = Modifier
+        modifier = modifier
             .width(118.dp)
-            .clickable { onClick(item) }
+            .clickable(onClick = onClick)
     ) {
-        AsyncImage(
-            model = item.poster.ifBlank {
-                item.backdrop
-            },
-            contentDescription = item.name,
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(170.dp)
-                .clip(RoundedCornerShape(12.dp)),
-            contentScale = ContentScale.Crop
-        )
+                .height(168.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(RN_CARD)
+        ) {
+            if (item.poster.isNotBlank()) {
+                AsyncImage(
+                    model = item.poster,
+                    contentDescription = item.name,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            } else {
+                Icon(
+                    Icons.Default.Movie,
+                    contentDescription = null,
+                    tint = Color.Gray,
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .size(40.dp)
+                )
+            }
 
-        Spacer(modifier = Modifier.height(6.dp))
+            if (item.rating.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Color.Black.copy(alpha = 0.75f))
+                        .padding(horizontal = 6.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Default.Star,
+                        contentDescription = null,
+                        tint = Color(0xFFFFC107),
+                        modifier = Modifier.size(12.dp)
+                    )
+
+                    Text(
+                        text = item.rating,
+                        color = Color.White,
+                        fontSize = 10.sp
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.height(6.dp))
 
         Text(
             text = item.name,
             color = Color.White,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
             maxLines = 2
         )
 
         if (item.year.isNotBlank()) {
             Text(
                 text = item.year,
-                color = Color.LightGray,
-                fontSize = 11.sp
+                color = Color.Gray,
+                fontSize = 10.sp
             )
         }
     }
 }
 
 @Composable
-private fun ReelNestContentRail(
+private fun ReelNestContentRow(
     title: String,
     items: List<CatalogItem>,
-    loading: Boolean = false,
-    onItemClick: (CatalogItem) -> Unit
+    onItemClick: (CatalogItem) -> Unit,
+    onSeeAll: (() -> Unit)? = null
 ) {
+    if (items.isEmpty()) return
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 10.dp)
     ) {
-        Text(
-            text = title,
-            color = Color.White,
-            fontSize = 19.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(
-                horizontal = 16.dp,
-                vertical = 8.dp
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                color = Color.White,
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.weight(1f)
             )
-        )
 
-        when {
-            loading -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(120.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(
+            if (onSeeAll != null) {
+                TextButton(onClick = onSeeAll) {
+                    Text(
+                        "See all",
                         color = RN_RED
                     )
                 }
             }
+        }
 
-            items.isEmpty() -> {
-                Text(
-                    text = "No titles available right now.",
-                    color = Color.LightGray,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(
-                        horizontal = 16.dp,
-                        vertical = 12.dp
-                    )
-                )
-            }
-
-            else -> {
-                LazyRow(
-                    contentPadding = PaddingValues(
-                        horizontal = 16.dp
-                    ),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(
-                        items = items,
-                        key = {
-                            "${it.type}_${it.id}"
-                        }
-                    ) { item ->
-                        ReelNestPosterCard(
-                            item = item,
-                            onClick = onItemClick
-                        )
-                    }
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            items(
+                items = items,
+                key = {
+                    "${it.type}_${it.id}"
                 }
+            ) { item ->
+                ReelNestPoster(
+                    item = item,
+                    onClick = {
+                        onItemClick(item)
+                    }
+                )
             }
         }
     }
 }
 
 @Composable
-private fun ReelNestFranchisePage(
-    onItemClick: (CatalogItem) -> Unit
+private fun ReelNestHero(
+    item: CatalogItem?,
+    onPlay: (CatalogItem) -> Unit,
+    onDetails: (CatalogItem) -> Unit
 ) {
-    val groups = REELNEST_FRANCHISES
+    if (item == null) return
 
-    val movieResults = remember {
-        mutableStateMapOf<String, List<CatalogItem>>()
-    }
-
-    val seriesResults = remember {
-        mutableStateMapOf<String, List<CatalogItem>>()
-    }
-
-    val loadingGroups = remember {
-        mutableStateMapOf<String, Boolean>()
-    }
-
-    LaunchedEffect(Unit) {
-        groups.forEach { group ->
-            loadingGroups[group.title] = true
-
-            try {
-                val movies = tmdbFranchiseSearch(
-                    group.movieQuery,
-                    "movie"
-                )
-
-                movieResults[group.title] = movies
-
-                if (group.seriesQuery.isNotBlank()) {
-                    val series = tmdbFranchiseSearch(
-                        group.seriesQuery,
-                        "tv"
-                    )
-
-                    seriesResults[group.title] = series
-                }
-            } catch (_: Exception) {
-                movieResults[group.title] = emptyList()
-            } finally {
-                loadingGroups[group.title] = false
-            }
-        }
-    }
-
-    Column(
+    Box(
         modifier = Modifier
-            .fillMaxSize()
-            .background(RN_DARK)
+            .fillMaxWidth()
+            .height(420.dp)
     ) {
-        Text(
-            text = "Universes & Franchises",
-            color = Color.White,
-            fontSize = 25.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(18.dp)
+        val image = item.backdrop.ifBlank {
+            item.poster
+        }
+
+        if (image.isNotBlank()) {
+            AsyncImage(
+                model = image,
+                contentDescription = item.name,
+                modifier = Modifier.fillMaxSize(),
+                contentScale = ContentScale.Crop
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color.Transparent,
+                            RN_DARK.copy(alpha = 0.55f),
+                            RN_DARK
+                        )
+                    )
+                )
         )
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize()
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .padding(20.dp)
         ) {
-            groups.forEach { group ->
-                item(key = group.title) {
-                    ReelNestContentRail(
-                        title = group.title,
-                        items = movieResults[group.title]
-                            ?: emptyList(),
-                        loading = loadingGroups[group.title]
-                            ?: true,
-                        onItemClick = onItemClick
-                    )
+            Text(
+                text = item.name,
+                color = Color.White,
+                fontSize = 28.sp,
+                fontWeight = FontWeight.ExtraBold,
+                maxLines = 2
+            )
 
-                    if (group.seriesQuery.isNotBlank()) {
-                        ReelNestContentRail(
-                            title = "${group.title} Series",
-                            items = seriesResults[group.title]
-                                ?: emptyList(),
-                            loading = loadingGroups[group.title]
-                                ?: true,
-                            onItemClick = onItemClick
-                        )
+            if (item.year.isNotBlank()) {
+                Text(
+                    text = item.year,
+                    color = Color.LightGray,
+                    fontSize = 13.sp
+                )
+            }
+
+            if (item.overview.isNotBlank()) {
+                Text(
+                    text = item.overview,
+                    color = Color.LightGray,
+                    fontSize = 12.sp,
+                    maxLines = 3,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+
+            Spacer(Modifier.height(12.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Button(
+                    onClick = {
+                        onPlay(item)
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = RN_RED
+                    )
+                ) {
+                    Icon(
+                        Icons.Default.PlayArrow,
+                        contentDescription = null
+                    )
+                    Text("Watch")
+                }
+
+                OutlinedButton(
+                    onClick = {
+                        onDetails(item)
                     }
+                ) {
+                    Text(
+                        "More info",
+                        color = Color.White
+                    )
                 }
             }
         }
@@ -1572,10 +1632,237 @@ private fun ReelNestFranchisePage(
 }
 
 @Composable
-private fun ReelNestAnimePage(
+private fun ReelNestLoading(
+    message: String = "Loading ReelNest..."
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        CircularProgressIndicator(
+            color = RN_RED
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        Text(
+            message,
+            color = Color.LightGray,
+            fontSize = 13.sp
+        )
+    }
+}
+
+@Composable
+private fun ReelNestEmptyState(
+    title: String,
+    description: String = "",
+    actionText: String = "",
+    onAction: (() -> Unit)? = null
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(32.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            Icons.Default.MovieFilter,
+            contentDescription = null,
+            tint = Color.Gray,
+            modifier = Modifier.size(48.dp)
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        Text(
+            title,
+            color = Color.White,
+            fontWeight = FontWeight.Bold,
+            fontSize = 17.sp
+        )
+
+        if (description.isNotBlank()) {
+            Text(
+                description,
+                color = Color.Gray,
+                fontSize = 12.sp
+            )
+        }
+
+        if (onAction != null && actionText.isNotBlank()) {
+            Spacer(Modifier.height(12.dp))
+
+            Button(
+                onClick = onAction,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = RN_RED
+                )
+            ) {
+                Text(actionText)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReelNestBottomNavigation(
+    currentPage: String,
+    onNavigate: (String) -> Unit
+) {
+    val destinations = listOf(
+        "HOME" to Icons.Default.Home,
+        "DISCOVER" to Icons.Default.Explore,
+        "SEARCH" to Icons.Default.Search,
+        "MY_LIST" to Icons.Default.Bookmark,
+        "SETTINGS" to Icons.Default.Settings
+    )
+
+    NavigationBar(
+        containerColor = Color(0xFF18181F),
+        contentColor = Color.White
+    ) {
+        destinations.forEach { (page, icon) ->
+            NavigationBarItem(
+                selected = currentPage == page,
+                onClick = {
+                    onNavigate(page)
+                },
+                icon = {
+                    Icon(
+                        icon,
+                        contentDescription = page
+                    )
+                },
+                label = {
+                    Text(
+                        page.replace("_", " "),
+                        fontSize = 9.sp
+                    )
+                },
+                colors = NavigationBarItemDefaults.colors(
+                    selectedIconColor = RN_RED,
+                    selectedTextColor = RN_RED,
+                    indicatorColor = RN_RED.copy(alpha = 0.15f),
+                    unselectedIconColor = Color.Gray,
+                    unselectedTextColor = Color.Gray
+                )
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReelNestSectionTitle(
+    title: String,
+    subtitle: String = ""
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(
+                start = 16.dp,
+                end = 16.dp,
+                top = 16.dp,
+                bottom = 8.dp
+            )
+    ) {
+        Text(
+            title,
+            color = Color.White,
+            fontWeight = FontWeight.Bold,
+            fontSize = 21.sp
+        )
+
+        if (subtitle.isNotBlank()) {
+            Text(
+                subtitle,
+                color = Color.Gray,
+                fontSize = 12.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReelNestCategoryChip(
+    text: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    FilterChip(
+        selected = selected,
+        onClick = onClick,
+        label = {
+            Text(text)
+        },
+        colors = FilterChipDefaults.filterChipColors(
+            selectedContainerColor = RN_RED,
+            selectedLabelColor = Color.White,
+            containerColor = RN_CARD,
+            labelColor = Color.LightGray
+        )
+    )
+}
+
+@Composable
+private fun ReelNestCatalogGrid(
+    items: List<CatalogItem>,
     onItemClick: (CatalogItem) -> Unit
 ) {
-    var latest by remember {
+    if (items.isEmpty()) {
+        ReelNestEmptyState(
+            title = "No titles available",
+            description = "Try refreshing or check your connection."
+        )
+        return
+    }
+
+    LazyVerticalGrid(
+        columns = GridCells.Adaptive(minSize = 112.dp),
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp)
+    ) {
+        items(
+            items = items,
+            key = {
+                "${it.type}_${it.id}"
+            }
+        ) { item ->
+            ReelNestPoster(
+                item = item,
+                onClick = {
+                    onItemClick(item)
+                }
+            )
+        }
+    }
+}private val MARVEL_COLLECTION_IDS = listOf(
+    "86311",
+    "131292"
+)
+
+private val MIDDLE_EARTH_SEARCHES = listOf(
+    "The Lord of the Rings",
+    "The Hobbit"
+)
+
+private val NARNIA_SEARCHES = listOf(
+    "The Chronicles of Narnia"
+)
+
+@Composable
+private fun AnimeHubScreen(
+    onItemClick: (CatalogItem) -> Unit,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+
+    var latestAnime by remember {
         mutableStateOf<List<CatalogItem>>(emptyList())
     }
 
@@ -1591,36 +1878,50 @@ private fun ReelNestAnimePage(
         mutableStateOf(true)
     }
 
-    var adultConfirmed by remember {
+    var error by remember {
+        mutableStateOf("")
+    }
+
+    var showAdultCategory by remember {
         mutableStateOf(false)
+    }
+
+    var adultConfirmed by remember {
+        mutableStateOf(
+            preferences(context).getBoolean(
+                "adult_age_confirmed",
+                false
+            )
+        )
     }
 
     LaunchedEffect(Unit) {
         loading = true
+        error = ""
 
         try {
             coroutineScope {
-                val latestTask = async {
+                val latest = async {
                     tmdbAnimeLatest()
                 }
 
-                val ratedTask = async {
+                val rated = async {
                     tmdbAnimeHighestRated()
                 }
 
-                val moviesTask = async {
+                val movies = async {
                     tmdbAnimeMovies()
                 }
 
-                latest = latestTask.await()
-                highestRated = ratedTask.await()
-                animeMovies = moviesTask.await()
+                latestAnime = latest.await()
+                highestRated = rated.await()
+                animeMovies = movies.await()
             }
-        } catch (_: Exception) {
-            // Keep the page available if one request fails.
-        } finally {
-            loading = false
+        } catch (exception: Exception) {
+            error = exception.message ?: "Unable to load anime."
         }
+
+        loading = false
     }
 
     Column(
@@ -1628,565 +1929,713 @@ private fun ReelNestAnimePage(
             .fillMaxSize()
             .background(RN_DARK)
     ) {
-        Text(
-            text = "Anime Hub",
-            color = Color.White,
-            fontSize = 26.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(
-                horizontal = 16.dp,
-                vertical = 18.dp
-            )
+        ReelNestHeader(
+            title = "Anime Hub",
+            subtitle = "Explore anime series and movies",
+            onBack = onBack
         )
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize()
-        ) {
-            item {
-                ReelNestContentRail(
-                    title = "Latest Anime",
-                    items = latest,
-                    loading = loading,
-                    onItemClick = onItemClick
-                )
-            }
+        if (loading) {
+            ReelNestLoading("Loading Anime Hub...")
+        } else if (error.isNotBlank() && latestAnime.isEmpty()) {
+            ReelNestEmptyState(
+                title = "Anime could not load",
+                description = error,
+                actionText = "Retry",
+                onAction = {
+                    latestAnime = emptyList()
+                    highestRated = emptyList()
+                    animeMovies = emptyList()
+                    loading = true
+                }
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize()
+            ) {
+                item {
+                    ReelNestContentRow(
+                        title = "Latest Anime",
+                        items = latestAnime,
+                        onItemClick = onItemClick
+                    )
+                }
 
-            item {
-                ReelNestContentRail(
-                    title = "Highest-Rated Anime",
-                    items = highestRated,
-                    loading = loading,
-                    onItemClick = onItemClick
-                )
-            }
+                item {
+                    ReelNestContentRow(
+                        title = "Highest-Rated Anime",
+                        items = highestRated,
+                        onItemClick = onItemClick
+                    )
+                }
 
-            item {
-                ReelNestContentRail(
-                    title = "Anime Movies",
-                    items = animeMovies,
-                    loading = loading,
-                    onItemClick = onItemClick
-                )
-            }
+                item {
+                    ReelNestContentRow(
+                        title = "Anime Movies",
+                        items = animeMovies,
+                        onItemClick = onItemClick
+                    )
+                }
 
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(16.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(RN_CARD)
-                        .padding(16.dp)
-                ) {
-                    Text(
-                        text = "18+ Adult Category",
-                        color = Color.White,
-                        fontWeight = FontWeight.Bold,
-                        fontSize = 18.sp
+                item {
+                    ReelNestSectionTitle(
+                        title = "Adults Only",
+                        subtitle = "Separate 18+ category"
                     )
 
-                    Spacer(
-                        modifier = Modifier.height(8.dp)
-                    )
-
-                    Text(
-                        text = "This category is separate from normal anime browsing and is hidden until age confirmation.",
-                        color = Color.LightGray,
-                        fontSize = 13.sp
-                    )
-
-                    Spacer(
-                        modifier = Modifier.height(12.dp)
-                    )
-
-                    if (!adultConfirmed) {
-                        Button(
-                            onClick = {
-                                adultConfirmed = true
-                            },
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = RN_RED
-                            )
-                        ) {
-                            Text("I am 18 or older")
-                        }
-                    } else {
-                        Text(
-                            text = "Age confirmation accepted. No adult catalogue is connected yet.",
-                            color = Color.LightGray,
-                            fontSize = 13.sp
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = RN_CARD
                         )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp)
+                        ) {
+                            Text(
+                                "18+ Content",
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold
+                            )
+
+                            Spacer(Modifier.height(6.dp))
+
+                            Text(
+                                "This category is hidden by default and is separate from normal anime browsing.",
+                                color = Color.LightGray,
+                                fontSize = 12.sp
+                            )
+
+                            Spacer(Modifier.height(12.dp))
+
+                            Button(
+                                onClick = {
+                                    showAdultCategory = true
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = RN_RED
+                                )
+                            ) {
+                                Text("Open 18+ category")
+                            }
+                        }
                     }
                 }
             }
         }
     }
-}
 
-@Composable
-private fun ReelNestAddonCard(
-    addon: AddonInfo,
-    onToggle: (AddonInfo, Boolean) -> Unit,
-    onRefresh: (AddonInfo) -> Unit,
-    onRemove: (AddonInfo) -> Unit
-) {
-    var showRemoveConfirmation by remember {
-        mutableStateOf(false)
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 7.dp)
-            .clip(RoundedCornerShape(14.dp))
-            .background(RN_CARD)
-            .padding(15.dp)
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(
-                modifier = Modifier.weight(1f)
-            ) {
-                Text(
-                    text = addon.name,
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    fontSize = 16.sp
-                )
-
-                Text(
-                    text = "Version ${addon.version}",
-                    color = Color.LightGray,
-                    fontSize = 12.sp
-                )
-            }
-
-            Switch(
-                checked = addon.enabled,
-                onCheckedChange = {
-                    onToggle(addon, it)
-                },
-                colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
-                    checkedTrackColor = RN_RED
-                )
-            )
-        }
-
-        if (addon.description.isNotBlank()) {
-            Spacer(modifier = Modifier.height(8.dp))
-
-            Text(
-                text = addon.description,
-                color = Color.LightGray,
-                fontSize = 13.sp,
-                maxLines = 3
-            )
-        }
-
-        Spacer(modifier = Modifier.height(8.dp))
-
-        Text(
-            text = addon.url,
-            color = Color.Gray,
-            fontSize = 10.sp,
-            maxLines = 2
-        )
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.End
-        ) {
-            TextButton(
-                onClick = {
-                    onRefresh(addon)
-                }
-            ) {
-                Text("Refresh", color = Color.White)
-            }
-
-            TextButton(
-                onClick = {
-                    showRemoveConfirmation = true
-                }
-            ) {
-                Text("Remove", color = RN_RED)
-            }
-        }
-    }
-
-    if (showRemoveConfirmation) {
+    if (showAdultCategory) {
         AlertDialog(
             onDismissRequest = {
-                showRemoveConfirmation = false
+                showAdultCategory = false
             },
+            containerColor = RN_CARD,
             title = {
-                Text("Remove add-on?")
+                Text(
+                    "Age confirmation",
+                    color = Color.White
+                )
             },
             text = {
                 Text(
-                    "Remove ${addon.name} from ReelNest?"
+                    "This separate category is intended only for adults aged 18 or older. Do you confirm that you are at least 18?",
+                    color = Color.LightGray
                 )
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        showRemoveConfirmation = false
-                        onRemove(addon)
+                        adultConfirmed = true
+
+                        preferences(context)
+                            .edit()
+                            .putBoolean(
+                                "adult_age_confirmed",
+                                true
+                            )
+                            .apply()
+
+                        showAdultCategory = false
                     }
                 ) {
-                    Text("Remove")
+                    Text(
+                        "I am 18+",
+                        color = RN_RED
+                    )
                 }
             },
             dismissButton = {
                 TextButton(
                     onClick = {
-                        showRemoveConfirmation = false
+                        showAdultCategory = false
                     }
                 ) {
-                    Text("Cancel")
+                    Text(
+                        "Cancel",
+                        color = Color.LightGray
+                    )
                 }
             }
         )
     }
+
+    if (adultConfirmed && showAdultCategory) {
+        // The adult category remains separate from general recommendations.
+        // No explicit artwork or previews are loaded here.
+    }
 }
 
 @Composable
-private fun AddonsPage(
-    addons: List<AddonInfo>,
-    busy: Boolean,
-    status: String,
-    onInstall: (String) -> Unit,
-    onRemove: (AddonInfo) -> Unit,
-    onToggle: (AddonInfo, Boolean) -> Unit,
-    onRefresh: (AddonInfo) -> Unit
+private fun FranchiseScreen(
+    onItemClick: (CatalogItem) -> Unit,
+    onBack: () -> Unit
 ) {
-    var manifestUrl by remember {
+    var marvelMovies by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var marvelShows by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var middleEarth by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var narnia by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var loading by remember {
+        mutableStateOf(true)
+    }
+
+    var error by remember {
         mutableStateOf("")
     }
 
+    LaunchedEffect(Unit) {
+        loading = true
+        error = ""
+
+        try {
+            coroutineScope {
+                val marvel = async {
+                    tmdbList(
+                        "/discover/movie",
+                        "&with_companies=420&sort_by=popularity.desc",
+                        "movie"
+                    )
+                }
+
+                val marvelTv = async {
+                    tmdbList(
+                        "/discover/tv",
+                        "&with_companies=420&sort_by=popularity.desc",
+                        "tv"
+                    )
+                }
+
+                val lotr = async {
+                    tmdbFranchiseSearch(
+                        "The Lord of the Rings",
+                        "movie"
+                    )
+                }
+
+                val hobbit = async {
+                    tmdbFranchiseSearch(
+                        "The Hobbit",
+                        "movie"
+                    )
+                }
+
+                val narniaResults = async {
+                    tmdbFranchiseSearch(
+                        "The Chronicles of Narnia",
+                        "movie"
+                    )
+                }
+
+                marvelMovies = marvel.await()
+                marvelShows = marvelTv.await()
+
+                middleEarth = (
+                    lotr.await() + hobbit.await()
+                ).distinctBy {
+                    it.id
+                }
+
+                narnia = narniaResults.await()
+                    .distinctBy {
+                        it.id
+                    }
+            }
+        } catch (exception: Exception) {
+            error = exception.message
+                ?: "Unable to load franchises."
+        }
+
+        loading = false
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(RN_DARK)
     ) {
-        Text(
-            text = "Add-on Manager",
-            color = Color.White,
-            fontSize = 25.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(18.dp)
+        ReelNestHeader(
+            title = "Franchises",
+            subtitle = "Explore cinematic universes",
+            onBack = onBack
         )
 
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(RN_CARD)
-                .padding(15.dp)
+        if (loading) {
+            ReelNestLoading("Loading collections...")
+        } else if (
+            error.isNotBlank() &&
+            marvelMovies.isEmpty() &&
+            middleEarth.isEmpty()
         ) {
-            Text(
-                text = "Install Stremio Add-on",
-                color = Color.White,
-                fontWeight = FontWeight.Bold
+            ReelNestEmptyState(
+                title = "Collections unavailable",
+                description = error
             )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            OutlinedTextField(
-                value = manifestUrl,
-                onValueChange = {
-                    manifestUrl = it
-                },
-                modifier = Modifier.fillMaxWidth(),
-                label = {
-                    Text("Manifest URL")
-                },
-                placeholder = {
-                    Text("https://example.com/manifest.json")
-                },
-                singleLine = true,
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedTextColor = Color.White,
-                    unfocusedTextColor = Color.White,
-                    focusedBorderColor = RN_RED,
-                    unfocusedBorderColor = Color.Gray,
-                    focusedLabelColor = RN_RED,
-                    unfocusedLabelColor = Color.LightGray
-                )
-            )
-
-            Spacer(modifier = Modifier.height(10.dp))
-
-            Button(
-                onClick = {
-                    onInstall(manifestUrl)
-                },
-                enabled = !busy && manifestUrl.isNotBlank(),
-                modifier = Modifier.fillMaxWidth(),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = RN_RED
-                )
-            ) {
-                if (busy) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(18.dp),
-                        color = Color.White,
-                        strokeWidth = 2.dp
-                    )
-                } else {
-                    Text("Install Add-on")
-                }
-            }
-
-            if (status.isNotBlank()) {
-                Spacer(modifier = Modifier.height(8.dp))
-
-                Text(
-                    text = status,
-                    color = Color.LightGray,
-                    fontSize = 12.sp
-                )
-            }
-        }
-
-        Text(
-            text = "Installed Add-ons (${addons.size})",
-            color = Color.White,
-            fontSize = 18.sp,
-            fontWeight = FontWeight.Bold,
-            modifier = Modifier.padding(
-                horizontal = 16.dp,
-                vertical = 14.dp
-            )
-        )
-
-        if (addons.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "No add-ons installed yet.",
-                    color = Color.LightGray
-                )
-            }
         } else {
             LazyColumn(
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.fillMaxSize()
             ) {
-                items(
-                    items = addons,
-                    key = { it.id }
-                ) { addon ->
-                    ReelNestAddonCard(
-                        addon = addon,
-                        onToggle = onToggle,
-                        onRefresh = onRefresh,
-                        onRemove = onRemove
+                item {
+                    ReelNestContentRow(
+                        title = "Marvel Movies",
+                        items = marvelMovies,
+                        onItemClick = onItemClick
+                    )
+                }
+
+                item {
+                    ReelNestContentRow(
+                        title = "Marvel Series",
+                        items = marvelShows,
+                        onItemClick = onItemClick
+                    )
+                }
+
+                item {
+                    ReelNestContentRow(
+                        title = "The Lord of the Rings & Middle-earth",
+                        items = middleEarth,
+                        onItemClick = onItemClick
+                    )
+                }
+
+                item {
+                    ReelNestContentRow(
+                        title = "The Chronicles of Narnia",
+                        items = narnia,
+                        onItemClick = onItemClick
                     )
                 }
             }
         }
     }
 }
-
 @Composable
-private fun ReelNestDetailPage(
+private fun ReelNestDetailScreen(
     item: CatalogItem,
-    loading: Boolean,
-    onPlay: (CatalogItem) -> Unit,
-    onBack: () -> Unit
+    context: Context,
+    onBack: () -> Unit,
+    onPlay: (CatalogItem) -> Unit
 ) {
+    var details by remember(item.id) {
+        mutableStateOf(item)
+    }
+
+    var loading by remember(item.id) {
+        mutableStateOf(true)
+    }
+
+    var saved by remember(item.id) {
+        mutableStateOf(isInMyList(context, item))
+    }
+
+    var seasons by remember {
+        mutableStateOf<List<SeasonInfo>>(emptyList())
+    }
+
+    var selectedSeason by remember {
+        mutableIntStateOf(1)
+    }
+
+    var episodes by remember {
+        mutableStateOf<List<EpisodeInfo>>(emptyList())
+    }
+
+    LaunchedEffect(item.id, item.type) {
+        loading = true
+
+        try {
+            details = if (item.type == "tv") {
+                tmdbSeriesDetails(item.id)
+            } else {
+                tmdbMovieDetails(item.id)
+            }
+
+            if (item.type == "tv") {
+                val response = requestJson(
+                    tmdbAddress("/tv/${item.id}")
+                )
+
+                val seasonArray =
+                    response.optJSONArray("seasons")
+
+                val parsedSeasons = mutableListOf<SeasonInfo>()
+
+                if (seasonArray != null) {
+                    for (i in 0 until seasonArray.length()) {
+                        val season =
+                            seasonArray.optJSONObject(i) ?: continue
+
+                        val number = season.optInt("season_number")
+
+                        if (number == 0) continue
+
+                        parsedSeasons.add(
+                            SeasonInfo(
+                                number = number,
+                                name = safeString(
+                                    season,
+                                    "name",
+                                    "Season $number"
+                                ),
+                                episodeCount = season.optInt(
+                                    "episode_count"
+                                )
+                            )
+                        )
+                    }
+                }
+
+                seasons = parsedSeasons
+                selectedSeason = parsedSeasons.firstOrNull()
+                    ?.number ?: 1
+            }
+        } catch (_: Exception) {
+            details = item
+        }
+
+        loading = false
+    }
+
+    LaunchedEffect(item.id, selectedSeason) {
+        if (item.type != "tv") return@LaunchedEffect
+
+        try {
+            val response = requestJson(
+                tmdbAddress(
+                    "/tv/${item.id}/season/$selectedSeason"
+                )
+            )
+
+            val array = response.optJSONArray("episodes")
+                ?: JSONArray()
+
+            val parsed = mutableListOf<EpisodeInfo>()
+
+            for (i in 0 until array.length()) {
+                val episode = array.optJSONObject(i) ?: continue
+
+                parsed.add(
+                    EpisodeInfo(
+                        number = episode.optInt("episode_number"),
+                        name = safeString(
+                            episode,
+                            "name",
+                            "Episode"
+                        ),
+                        overview = safeString(episode, "overview"),
+                        still = tmdbImage(
+                            episode.optString("still_path")
+                        ),
+                        rating = String.format(
+                            java.util.Locale.US,
+                            "%.1f",
+                            episode.optDouble("vote_average")
+                        )
+                    )
+                )
+            }
+
+            episodes = parsed
+        } catch (_: Exception) {
+            episodes = emptyList()
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(RN_DARK)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(
-                    Icons.Default.ArrowBack,
-                    contentDescription = "Back",
-                    tint = Color.White
-                )
-            }
-
-            Text(
-                text = item.name,
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                fontSize = 19.sp,
-                maxLines = 1
-            )
-        }
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize()
-        ) {
-            item {
-                AsyncImage(
-                    model = item.backdrop.ifBlank {
-                        item.poster
-                    },
-                    contentDescription = item.name,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(230.dp),
-                    contentScale = ContentScale.Crop
-                )
-            }
-
-            item {
-                Column(
-                    modifier = Modifier.padding(18.dp)
+        ReelNestHeader(
+            title = "Details",
+            onBack = onBack,
+            actions = {
+                IconButton(
+                    onClick = {
+                        saved = addToMyList(context, item)
+                    }
                 ) {
-                    Text(
-                        text = item.name,
-                        color = Color.White,
-                        fontSize = 25.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-
-                    Text(
-                        text = buildString {
-                            if (item.year.isNotBlank()) {
-                                append(item.year)
-                            }
-
-                            if (item.rating.isNotBlank()) {
-                                if (isNotEmpty()) append("  •  ")
-                                append("★ ${item.rating}")
-                            }
-
-                            if (item.type.isNotBlank()) {
-                                if (isNotEmpty()) append("  •  ")
-                                append(
-                                    if (item.type == "tv") {
-                                        "Series"
-                                    } else {
-                                        "Movie"
-                                    }
-                                )
-                            }
+                    Icon(
+                        if (saved) {
+                            Icons.Default.Bookmark
+                        } else {
+                            Icons.Default.BookmarkBorder
                         },
-                        color = Color.LightGray,
-                        fontSize = 13.sp
+                        contentDescription = "My List",
+                        tint = RN_RED
                     )
+                }
+            }
+        )
 
-                    Spacer(modifier = Modifier.height(15.dp))
-
-                    Button(
-                        onClick = {
-                            onPlay(item)
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = RN_RED
-                        )
+        if (loading) {
+            ReelNestLoading("Loading details...")
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize()
+            ) {
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(230.dp)
                     ) {
-                        Icon(
-                            Icons.Default.PlayArrow,
-                            contentDescription = null
-                        )
+                        val image = details.backdrop.ifBlank {
+                            details.poster
+                        }
 
-                        Spacer(
-                            modifier = Modifier.width(6.dp)
-                        )
-
-                        Text("Find Streams")
-                    }
-
-                    if (item.overview.isNotBlank()) {
-                        Spacer(
-                            modifier = Modifier.height(18.dp)
-                        )
-
-                        Text(
-                            text = "Overview",
-                            color = Color.White,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        Spacer(
-                            modifier = Modifier.height(6.dp)
-                        )
-
-                        Text(
-                            text = item.overview,
-                            color = Color.LightGray,
-                            fontSize = 14.sp
-                        )
-                    }
-
-                    if (item.genres.isNotEmpty()) {
-                        Spacer(
-                            modifier = Modifier.height(15.dp)
-                        )
-
-                        Text(
-                            text = "Genres: ${item.genres.joinToString(", ")}",
-                            color = Color.LightGray,
-                            fontSize = 13.sp
-                        )
-                    }
-
-                    if (item.cast.isNotEmpty()) {
-                        Spacer(
-                            modifier = Modifier.height(18.dp)
-                        )
-
-                        Text(
-                            text = "Cast",
-                            color = Color.White,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        item.cast.forEach { person ->
-                            Text(
-                                text = "${person.first} as ${person.second}",
-                                color = Color.LightGray,
-                                fontSize = 13.sp,
-                                modifier = Modifier.padding(
-                                    vertical = 4.dp
-                                )
+                        if (image.isNotBlank()) {
+                            AsyncImage(
+                                model = image,
+                                contentDescription = details.name,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop
                             )
                         }
                     }
 
-                    if (item.trailer.isNotBlank()) {
-                        Spacer(
-                            modifier = Modifier.height(14.dp)
+                    Column(
+                        modifier = Modifier.padding(16.dp)
+                    ) {
+                        Text(
+                            details.name,
+                            color = Color.White,
+                            fontSize = 25.sp,
+                            fontWeight = FontWeight.Bold
                         )
 
-                        OutlinedButton(
-                            onClick = {
-                                onPlay(item.copy(
-                                    trailer = item.trailer
-                                ))
+                        Text(
+                            "${details.year}  •  ${details.type.uppercase()}  •  ★ ${details.rating}",
+                            color = Color.LightGray,
+                            fontSize = 12.sp
+                        )
+
+                        Spacer(Modifier.height(12.dp))
+
+                        Text(
+                            details.overview.ifBlank {
+                                "No description available."
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            color = Color.LightGray,
+                            fontSize = 14.sp
+                        )
+
+                        Spacer(Modifier.height(16.dp))
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            Text("Trailer available")
+                            Button(
+                                onClick = {
+                                    onPlay(details)
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = RN_RED
+                                )
+                            ) {
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = null
+                                )
+                                Text("Watch now")
+                            }
+
+                            OutlinedButton(
+                                onClick = {
+                                    saved = addToMyList(context, item)
+                                }
+                            ) {
+                                Icon(
+                                    Icons.Default.Bookmark,
+                                    contentDescription = null
+                                )
+                                Text(
+                                    if (saved) "Saved" else "My List"
+                                )
+                            }
+                        }
+
+                        if (details.trailer.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+
+                            OutlinedButton(
+                                onClick = {
+                                    val intent = Intent(
+                                        Intent.ACTION_VIEW,
+                                        Uri.parse(details.trailer)
+                                    )
+
+                                    context.startActivity(intent)
+                                }
+                            ) {
+                                Icon(
+                                    Icons.Default.PlayCircle,
+                                    contentDescription = null
+                                )
+                                Text("Watch trailer")
+                            }
+                        }
+                    }
+                }
+
+                if (details.cast.isNotEmpty()) {
+                    item {
+                        ReelNestSectionTitle(
+                            "Cast",
+                            "Featured actors and characters"
+                        )
+
+                        details.cast.forEach { (name, character) ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(
+                                        horizontal = 16.dp,
+                                        vertical = 6.dp
+                                    )
+                            ) {
+                                Column {
+                                    Text(
+                                        name,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Medium
+                                    )
+
+                                    Text(
+                                        character,
+                                        color = Color.Gray,
+                                        fontSize = 12.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (item.type == "tv") {
+                    item {
+                        ReelNestSectionTitle(
+                            "Seasons",
+                            "Choose a season"
+                        )
+
+                        LazyRow(
+                            contentPadding = PaddingValues(
+                                horizontal = 16.dp
+                            ),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            items(seasons) { season ->
+                                ReelNestCategoryChip(
+                                    text = season.name,
+                                    selected = selectedSeason == season.number,
+                                    onClick = {
+                                        selectedSeason = season.number
+                                    }
+                                )
+                            }
                         }
                     }
 
-                    if (loading) {
-                        CircularProgressIndicator(
-                            color = RN_RED
+                    item {
+                        ReelNestSectionTitle(
+                            "Episodes",
+                            "Season $selectedSeason"
                         )
+                    }
+
+                    items(episodes) { episode ->
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(
+                                    horizontal = 16.dp,
+                                    vertical = 6.dp
+                                )
+                                .clickable {
+                                    onPlay(details)
+                                },
+                            colors = CardDefaults.cardColors(
+                                containerColor = RN_CARD
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (episode.still.isNotBlank()) {
+                                    AsyncImage(
+                                        model = episode.still,
+                                        contentDescription = episode.name,
+                                        modifier = Modifier
+                                            .size(110.dp, 65.dp)
+                                            .clip(
+                                                RoundedCornerShape(8.dp)
+                                            ),
+                                        contentScale = ContentScale.Crop
+                                    )
+                                }
+
+                                Spacer(Modifier.width(12.dp))
+
+                                Column(
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    Text(
+                                        "${episode.number}. ${episode.name}",
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+
+                                    Text(
+                                        episode.overview,
+                                        color = Color.Gray,
+                                        fontSize = 11.sp,
+                                        maxLines = 2
+                                    )
+                                }
+
+                                Icon(
+                                    Icons.Default.PlayArrow,
+                                    contentDescription = "Play episode",
+                                    tint = RN_RED
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -2196,389 +2645,593 @@ private fun ReelNestDetailPage(
 
 @OptIn(UnstableApi::class)
 @Composable
-private fun ReelNestVideoPlayer(
+private fun ReelNestPlayerScreen(
+    item: CatalogItem,
     stream: StreamInfo,
-    onClose: () -> Unit
+    context: Context,
+    onBack: () -> Unit,
+    onNextEpisode: (() -> Unit)? = null
 ) {
-    val context = LocalContext.current
+    val player = remember {
+        ExoPlayer.Builder(context).build()
+    }
 
     var playerError by remember {
         mutableStateOf("")
     }
 
-    val exoPlayer = remember(stream.url) {
-        ExoPlayer.Builder(context).build().apply {
-            val mediaItemBuilder = MediaItem.Builder()
-                .setUri(stream.url)
+    var buffering by remember {
+        mutableStateOf(true)
+    }
 
-            if (stream.mimeType.isNotBlank()) {
-                mediaItemBuilder.setMimeType(
-                    stream.mimeType
-                )
+    var playbackPosition by remember {
+        mutableLongStateOf(
+            getPlaybackPosition(context, item)
+        )
+    }
+
+    var playbackDuration by remember {
+        mutableLongStateOf(0L)
+    }
+
+    DisposableEffect(player) {
+        val listener = object : Player.Listener {
+            override fun onPlayerError(error: PlaybackException) {
+                playerError = error.message
+                    ?: "Playback failed."
             }
 
-            if (stream.subtitles.isNotEmpty()) {
-                val subtitleConfigurations =
-                    stream.subtitles.mapNotNull { subtitle ->
-                        if (
-                            !subtitle.url.startsWith(
-                                "https://",
-                                true
-                            ) &&
-                            !subtitle.url.startsWith(
-                                "http://",
-                                true
-                            )
-                        ) {
-                            null
-                        } else {
-                            val mime = when {
-                                subtitle.url.contains(
-                                    ".vtt",
-                                    true
-                                ) -> "text/vtt"
+            override fun onPlaybackStateChanged(
+                playbackState: Int
+            ) {
+                buffering =
+                    playbackState == Player.STATE_BUFFERING
 
-                                subtitle.url.contains(
-                                    ".srt",
-                                    true
-                                ) -> "application/x-subrip"
-
-                                subtitle.url.contains(
-                                    ".ttml",
-                                    true
-                                ) -> "application/ttml+xml"
-
-                                else -> "text/vtt"
-                            }
-
-                            MediaItem.SubtitleConfiguration
-                                .Builder(
-                                    Uri.parse(subtitle.url)
-                                )
-                                .setMimeType(mime)
-                                .setLanguage(
-                                    subtitle.language.ifBlank {
-                                        "und"
-                                    }
-                                )
-                                .setLabel(
-                                    subtitle.label.ifBlank {
-                                        subtitleLanguageName(
-                                            subtitle.language
-                                        )
-                                    }
-                                )
-                                .setSelectionFlags(
-                                    0
-                                )
-                                .build()
-                        }
-                    }
-
-                mediaItemBuilder.setSubtitleConfigurations(
-                    subtitleConfigurations
-                )
-            }
-
-            setMediaItem(mediaItemBuilder.build())
-
-            addListener(
-                object : Player.Listener {
-                    override fun onPlayerError(
-                        error: PlaybackException
-                    ) {
-                        playerError = error.message
-                            ?: "Playback failed."
-                    }
+                if (playbackState == Player.STATE_ENDED) {
+                    clearPlaybackPosition(context, item)
+                    onNextEpisode?.invoke()
                 }
+            }
+
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying) {
+                    playerError = ""
+                }
+            }
+        }
+
+        player.addListener(listener)
+
+        onDispose {
+            playbackPosition = player.currentPosition
+            playbackDuration = player.duration.coerceAtLeast(0L)
+
+            savePlaybackPosition(
+                context,
+                item,
+                playbackPosition,
+                playbackDuration
             )
 
-            prepare()
-            playWhenReady = true
+            saveWatchHistory(
+                context,
+                item,
+                position = playbackPosition,
+                duration = playbackDuration
+            )
+
+            player.removeListener(listener)
+            player.release()
         }
     }
 
-    DisposableEffect(exoPlayer) {
-        onDispose {
-            exoPlayer.release()
+    LaunchedEffect(stream.url) {
+        if (stream.url.isBlank()) {
+            playerError = "This stream has no playable URL."
+            buffering = false
+            return@LaunchedEffect
+        }
+
+        try {
+            val mediaItem = MediaItem.Builder()
+                .setUri(stream.url)
+                .apply {
+                    if (stream.mimeType.isNotBlank()) {
+                        setMimeType(stream.mimeType)
+                    }
+                }
+                .build()
+
+            player.setMediaItem(mediaItem)
+            player.prepare()
+
+            if (playbackPosition > 0L) {
+                player.seekTo(playbackPosition)
+            }
+
+            player.playWhenReady = true
+        } catch (exception: Exception) {
+            playerError = exception.message
+                ?: "Unable to start playback."
         }
     }
 
-    Column(
+    BackHandler {
+        onBack()
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(Color(0xFF17171D))
-                .padding(8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(
-                    Icons.Default.ArrowBack,
-                    contentDescription = "Close player",
-                    tint = Color.White
-                )
-            }
-
-            Text(
-                text = stream.title,
-                color = Color.White,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1
-            )
-        }
-
         AndroidView(
             factory = { viewContext ->
                 PlayerView(viewContext).apply {
-                    player = exoPlayer
+                    this.player = player
                     useController = true
                     controllerAutoShow = true
+                    setShowBuffering(
+                        PlayerView.SHOW_BUFFERING_ALWAYS
+                    )
                 }
             },
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
+            modifier = Modifier.fillMaxSize()
         )
+
+        if (buffering) {
+            CircularProgressIndicator(
+                modifier = Modifier.align(Alignment.Center),
+                color = RN_RED
+            )
+        }
 
         if (playerError.isNotBlank()) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .padding(24.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    playerError,
+                    color = Color.White
+                )
+
+                Spacer(Modifier.height(12.dp))
+
+                Button(
+                    onClick = {
+                        playerError = ""
+                        player.prepare()
+                        player.play()
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = RN_RED
+                    )
+                ) {
+                    Text("Retry")
+                }
+            }
+        }
+
+        IconButton(
+            onClick = onBack,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+                .background(
+                    Color.Black.copy(alpha = 0.5f),
+                    CircleShape
+                )
+        ) {
+            Icon(
+                Icons.Default.ArrowBack,
+                contentDescription = "Back",
+                tint = Color.White
+            )
+        }
+    }
+}
+private data class ReelNestSettings(
+    val autoplay: Boolean = true,
+    val subtitlesEnabled: Boolean = true,
+    val subtitleLanguage: String = "English",
+    val subtitleSize: Float = 20f,
+    val playbackQuality: String = "Auto",
+    val accent: String = "Red",
+    val darkMode: Boolean = true
+)
+
+private fun loadReelNestSettings(
+    context: Context
+): ReelNestSettings {
+    val prefs = preferences(context)
+
+    return ReelNestSettings(
+        autoplay = prefs.getBoolean("autoplay", true),
+        subtitlesEnabled = prefs.getBoolean(
+            "subtitles_enabled",
+            true
+        ),
+        subtitleLanguage = prefs.getString(
+            "subtitle_language",
+            "English"
+        ) ?: "English",
+        subtitleSize = prefs.getFloat(
+            "subtitle_size",
+            20f
+        ),
+        playbackQuality = prefs.getString(
+            "playback_quality",
+            "Auto"
+        ) ?: "Auto",
+        accent = prefs.getString(
+            "accent",
+            "Red"
+        ) ?: "Red",
+        darkMode = prefs.getBoolean(
+            "dark_mode",
+            true
+        )
+    )
+}
+
+private fun saveReelNestSetting(
+    context: Context,
+    key: String,
+    value: Any
+) {
+    val editor = preferences(context).edit()
+
+    when (value) {
+        is Boolean -> editor.putBoolean(key, value)
+        is String -> editor.putString(key, value)
+        is Float -> editor.putFloat(key, value)
+        is Int -> editor.putInt(key, value)
+        is Long -> editor.putLong(key, value)
+    }
+
+    editor.apply()
+}
+
+@Composable
+private fun ReelNestSettingsScreen(
+    context: Context,
+    onBack: () -> Unit
+) {
+    var settings by remember {
+        mutableStateOf(loadReelNestSettings(context))
+    }
+
+    fun updateSettings(updated: ReelNestSettings) {
+        settings = updated
+
+        saveReelNestSetting(
+            context,
+            "autoplay",
+            updated.autoplay
+        )
+
+        saveReelNestSetting(
+            context,
+            "subtitles_enabled",
+            updated.subtitlesEnabled
+        )
+
+        saveReelNestSetting(
+            context,
+            "subtitle_language",
+            updated.subtitleLanguage
+        )
+
+        saveReelNestSetting(
+            context,
+            "subtitle_size",
+            updated.subtitleSize
+        )
+
+        saveReelNestSetting(
+            context,
+            "playback_quality",
+            updated.playbackQuality
+        )
+
+        saveReelNestSetting(
+            context,
+            "accent",
+            updated.accent
+        )
+
+        saveReelNestSetting(
+            context,
+            "dark_mode",
+            updated.darkMode
+        )
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        ReelNestHeader(
+            title = "Settings",
+            subtitle = "Customize ReelNest",
+            onBack = onBack
+        )
+
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(16.dp)
+        ) {
+            item {
+                ReelNestSectionTitle(
+                    "Appearance",
+                    "Personalize the app"
+                )
+
+                SettingSwitch(
+                    title = "Dark appearance",
+                    description = "Use the dark ReelNest interface",
+                    checked = settings.darkMode,
+                    onCheckedChange = {
+                        updateSettings(
+                            settings.copy(darkMode = it)
+                        )
+                    }
+                )
+
+                Text(
+                    "Accent colour",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("Red", "Blue", "Purple", "Green").forEach {
+                        ReelNestCategoryChip(
+                            text = it,
+                            selected = settings.accent == it,
+                            onClick = {
+                                updateSettings(
+                                    settings.copy(accent = it)
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+
+            item {
+                Spacer(Modifier.height(20.dp))
+
+                ReelNestSectionTitle(
+                    "Playback",
+                    "Video playback preferences"
+                )
+
+                SettingSwitch(
+                    title = "Autoplay",
+                    description = "Automatically continue playback",
+                    checked = settings.autoplay,
+                    onCheckedChange = {
+                        updateSettings(
+                            settings.copy(autoplay = it)
+                        )
+                    }
+                )
+
+                Text(
+                    "Playback quality",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+
+                Column {
+                    listOf(
+                        "Auto",
+                        "1080p",
+                        "720p",
+                        "480p"
+                    ).forEach { quality ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable {
+                                    updateSettings(
+                                        settings.copy(
+                                            playbackQuality = quality
+                                        )
+                                    )
+                                }
+                                .padding(vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(
+                                selected = settings.playbackQuality == quality,
+                                onClick = {
+                                    updateSettings(
+                                        settings.copy(
+                                            playbackQuality = quality
+                                        )
+                                    )
+                                },
+                                colors = RadioButtonDefaults.colors(
+                                    selectedColor = RN_RED
+                                )
+                            )
+
+                            Text(
+                                quality,
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                Spacer(Modifier.height(20.dp))
+
+                ReelNestSectionTitle(
+                    "Subtitles",
+                    "Subtitle display preferences"
+                )
+
+                SettingSwitch(
+                    title = "Enable subtitles",
+                    description = "Show subtitles when available",
+                    checked = settings.subtitlesEnabled,
+                    onCheckedChange = {
+                        updateSettings(
+                            settings.copy(
+                                subtitlesEnabled = it
+                            )
+                        )
+                    }
+                )
+
+                Text(
+                    "Preferred language",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.padding(vertical = 8.dp)
+                )
+
+                listOf(
+                    "English",
+                    "Swahili",
+                    "French",
+                    "Spanish",
+                    "German",
+                    "Arabic"
+                ).forEach { language ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                updateSettings(
+                                    settings.copy(
+                                        subtitleLanguage = language
+                                    )
+                                )
+                            }
+                            .padding(vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        RadioButton(
+                            selected = settings.subtitleLanguage == language,
+                            onClick = {
+                                updateSettings(
+                                    settings.copy(
+                                        subtitleLanguage = language
+                                    )
+                                )
+                            },
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = RN_RED
+                            )
+                        )
+
+                        Text(
+                            language,
+                            color = Color.White
+                        )
+                    }
+                }
+
+                Text(
+                    "Subtitle size: ${settings.subtitleSize.toInt()}",
+                    color = Color.White,
+                    modifier = Modifier.padding(top = 12.dp)
+                )
+
+                Slider(
+                    value = settings.subtitleSize,
+                    onValueChange = {
+                        updateSettings(
+                            settings.copy(subtitleSize = it)
+                        )
+                    },
+                    valueRange = 12f..32f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = RN_RED,
+                        activeTrackColor = RN_RED
+                    )
+                )
+            }
+
+            item {
+                Spacer(Modifier.height(20.dp))
+
+                Text(
+                    "ReelNest",
+                    color = Color.White,
+                    fontWeight = FontWeight.Bold
+                )
+
+                Text(
+                    "Version 1.9.3",
+                    color = Color.Gray,
+                    fontSize = 12.sp
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingSwitch(
+    title: String,
+    description: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(
+            modifier = Modifier.weight(1f)
+        ) {
             Text(
-                text = playerError,
+                title,
                 color = Color.White,
-                modifier = Modifier.padding(12.dp)
+                fontWeight = FontWeight.Medium
+            )
+
+            Text(
+                description,
+                color = Color.Gray,
+                fontSize = 11.sp
             )
         }
+
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = RN_RED
+            )
+        )
     }
 }
 
-private suspend fun playEpicFantasySound() =
-    withContext(Dispatchers.IO) {
-        val sampleRate = 22050
-        val durationSeconds = 3.4
-        val sampleCount = (sampleRate * durationSeconds).toInt()
-        val samples = ShortArray(sampleCount)
-
-        val frequencies = doubleArrayOf(
-            65.41,
-            98.00,
-            130.81,
-            164.81,
-            196.00
-        )
-
-        for (i in samples.indices) {
-            val time = i.toDouble() / sampleRate
-            val progress = time / durationSeconds
-
-            val attack = minOf(1.0, time / 0.8)
-            val release = minOf(
-                1.0,
-                (durationSeconds - time) / 0.8
-            )
-
-            val envelope = attack * release
-            var sound = 0.0
-
-            frequencies.forEachIndexed { index, frequency ->
-                val layer = kotlin.math.sin(
-                    2.0 * Math.PI * frequency * time
-                )
-
-                val harmonic = kotlin.math.sin(
-                    2.0 * Math.PI * frequency * 2.0 * time
-                )
-
-                val weight = 1.0 / (index + 1)
-
-                sound += (
-                    layer * 0.75 +
-                        harmonic * 0.25
-                    ) * weight
-            }
-
-            val normalized = sound / 2.0
-            val finalSample = normalized * envelope * 0.35
-
-            samples[i] = (
-                finalSample.coerceIn(-1.0, 1.0) * 32767
-            ).toInt().toShort()
-        }
-
-        var audioTrack: android.media.AudioTrack? = null
-
-        try {
-            val attributes =
-                android.media.AudioAttributes.Builder()
-                    .setUsage(
-                        android.media.AudioAttributes.USAGE_MEDIA
-                    )
-                    .setContentType(
-                        android.media.AudioAttributes.CONTENT_TYPE_MUSIC
-                    )
-                    .build()
-
-            val format =
-                android.media.AudioFormat.Builder()
-                    .setEncoding(
-                        android.media.AudioFormat.ENCODING_PCM_16BIT
-                    )
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(
-                        android.media.AudioFormat.CHANNEL_OUT_MONO
-                    )
-                    .build()
-
-            audioTrack =
-                android.media.AudioTrack.Builder()
-                    .setAudioAttributes(attributes)
-                    .setAudioFormat(format)
-                    .setTransferMode(
-                        android.media.AudioTrack.MODE_STATIC
-                    )
-                    .setBufferSizeInBytes(samples.size * 2)
-                    .build()
-
-            audioTrack.write(
-                samples,
-                0,
-                samples.size,
-                android.media.AudioTrack.WRITE_BLOCKING
-            )
-
-            audioTrack.play()
-            delay(3500)
-        } catch (_: Exception) {
-            // Sound failure must never prevent app startup.
-        } finally {
-            try {
-                audioTrack?.stop()
-                audioTrack?.release()
-            } catch (_: Exception) {
-            }
-        }
-    }
-    
 @Composable
-private fun ReelNestBrowsePage(
-    page: ReelNestPage,
+private fun ReelNestMyListScreen(
+    context: Context,
     onItemClick: (CatalogItem) -> Unit
 ) {
-    var trending by remember {
-        mutableStateOf<List<CatalogItem>>(emptyList())
-    }
-
-    var popular by remember {
-        mutableStateOf<List<CatalogItem>>(emptyList())
-    }
-
-    var topRated by remember {
-        mutableStateOf<List<CatalogItem>>(emptyList())
-    }
-
-    var loading by remember {
-        mutableStateOf(true)
-    }
-
-    val pageTitle = when (page) {
-        ReelNestPage.DISCOVER -> "Discover"
-        ReelNestPage.MOVIES -> "Movies"
-        ReelNestPage.SERIES -> "Series"
-        else -> "Browse"
-    }
-
-    LaunchedEffect(page) {
-        loading = true
-        trending = emptyList()
-        popular = emptyList()
-        topRated = emptyList()
-
-        try {
-            coroutineScope {
-                when (page) {
-                    ReelNestPage.DISCOVER -> {
-                        val trendingTask = async {
-                            tmdbList(
-                                "/trending/all/week",
-                                "&include_adult=false",
-                                "movie"
-                            )
-                        }
-
-                        val moviesTask = async {
-                            tmdbList(
-                                "/movie/popular",
-                                "&include_adult=false",
-                                "movie"
-                            )
-                        }
-
-                        val seriesTask = async {
-                            tmdbList(
-                                "/tv/popular",
-                                "&include_adult=false",
-                                "tv"
-                            )
-                        }
-
-                        trending = trendingTask.await()
-                        popular = moviesTask.await()
-                        topRated = seriesTask.await()
-                    }
-
-                    ReelNestPage.MOVIES -> {
-                        val popularTask = async {
-                            tmdbList(
-                                "/movie/popular",
-                                "&include_adult=false",
-                                "movie"
-                            )
-                        }
-
-                        val ratedTask = async {
-                            tmdbList(
-                                "/movie/top_rated",
-                                "&include_adult=false",
-                                "movie"
-                            )
-                        }
-
-                        popular = popularTask.await()
-                        topRated = ratedTask.await()
-                    }
-
-                    ReelNestPage.SERIES -> {
-                        val popularTask = async {
-                            tmdbList(
-                                "/tv/popular",
-                                "&include_adult=false",
-                                "tv"
-                            )
-                        }
-
-                        val ratedTask = async {
-                            tmdbList(
-                                "/tv/top_rated",
-                                "&include_adult=false",
-                                "tv"
-                            )
-                        }
-
-                        popular = popularTask.await()
-                        topRated = ratedTask.await()
-                    }
-
-                    else -> Unit
-                }
-            }
-        } catch (_: Exception) {
-            // Keep the page usable if a catalogue request fails.
-        } finally {
-            loading = false
-        }
+    var items by remember {
+        mutableStateOf(loadMyList(context))
     }
 
     Column(
@@ -2586,207 +3239,51 @@ private fun ReelNestBrowsePage(
             .fillMaxSize()
             .background(RN_DARK)
     ) {
-        Text(
-            text = pageTitle,
-            color = RN_RED,
-            fontSize = 28.sp,
-            fontWeight = FontWeight.ExtraBold,
-            modifier = Modifier.padding(
-                horizontal = 18.dp,
-                vertical = 15.dp
-            )
+        ReelNestHeader(
+            title = "My List",
+            subtitle = "${items.size} saved titles"
         )
 
-        LazyColumn(
-            modifier = Modifier.fillMaxSize()
-        ) {
-            if (page == ReelNestPage.DISCOVER) {
-                item {
-                    ReelNestContentRail(
-                        title = "Trending This Week",
-                        items = trending,
-                        loading = loading,
-                        onItemClick = onItemClick
-                    )
-                }
-
-                item {
-                    ReelNestContentRail(
-                        title = "Popular Movies",
-                        items = popular,
-                        loading = loading,
-                        onItemClick = onItemClick
-                    )
-                }
-
-                item {
-                    ReelNestContentRail(
-                        title = "Popular Series",
-                        items = topRated,
-                        loading = loading,
-                        onItemClick = onItemClick
-                    )
-                }
-            } else {
-                item {
-                    ReelNestContentRail(
-                        title = if (page == ReelNestPage.MOVIES) {
-                            "Popular Movies"
-                        } else {
-                            "Popular Series"
-                        },
-                        items = popular,
-                        loading = loading,
-                        onItemClick = onItemClick
-                    )
-                }
-
-                item {
-                    ReelNestContentRail(
-                        title = if (page == ReelNestPage.MOVIES) {
-                            "Top Rated Movies"
-                        } else {
-                            "Top Rated Series"
-                        },
-                        items = topRated,
-                        loading = loading,
-                        onItemClick = onItemClick
-                    )
-                }
-            }
-        }
-    }
-}
-@Composable
-private fun ReelNestHomePage(
-    onItemClick: (CatalogItem) -> Unit
-) {
-    var trending by remember {
-        mutableStateOf<List<CatalogItem>>(emptyList())
-    }
-
-    var popularMovies by remember {
-        mutableStateOf<List<CatalogItem>>(emptyList())
-    }
-
-    var popularSeries by remember {
-        mutableStateOf<List<CatalogItem>>(emptyList())
-    }
-
-    var loading by remember {
-        mutableStateOf(true)
-    }
-
-    LaunchedEffect(Unit) {
-        loading = true
-
-        try {
-            coroutineScope {
-                val trendingTask = async {
-                    tmdbList(
-                        "/trending/all/week",
-                        "&include_adult=false",
-                        "movie"
-                    )
-                }
-
-                val moviesTask = async {
-                    tmdbList(
-                        "/movie/popular",
-                        "&include_adult=false",
-                        "movie"
-                    )
-                }
-
-                val seriesTask = async {
-                    tmdbList(
-                        "/tv/popular",
-                        "&include_adult=false",
-                        "tv"
-                    )
-                }
-
-                trending = trendingTask.await()
-                    .map {
-                        if (it.type == "movie" || it.type == "tv") {
-                            it
-                        } else {
-                            it.copy(type = "movie")
-                        }
+        if (items.isEmpty()) {
+            ReelNestEmptyState(
+                title = "Your list is empty",
+                description = "Save movies and series to find them here."
+            )
+        } else {
+            LazyVerticalGrid(
+                columns = GridCells.Adaptive(minSize = 112.dp),
+                contentPadding = PaddingValues(16.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(18.dp)
+            ) {
+                items(
+                    items = items,
+                    key = {
+                        "${it.type}_${it.id}"
                     }
-
-                popularMovies = moviesTask.await()
-                popularSeries = seriesTask.await()
-            }
-        } catch (_: Exception) {
-            // Home remains usable if a catalogue request fails.
-        } finally {
-            loading = false
-        }
-    }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(RN_DARK)
-    ) {
-        Text(
-            text = "ReelNest",
-            color = RN_RED,
-            fontSize = 28.sp,
-            fontWeight = FontWeight.ExtraBold,
-            modifier = Modifier.padding(
-                horizontal = 18.dp,
-                vertical = 15.dp
-            )
-        )
-
-        LazyColumn(
-            modifier = Modifier.fillMaxSize()
-        ) {
-            item {
-                ReelNestContentRail(
-                    title = "Trending This Week",
-                    items = trending,
-                    loading = loading,
-                    onItemClick = onItemClick
-                )
-            }
-
-            item {
-                ReelNestContentRail(
-                    title = "Popular Movies",
-                    items = popularMovies,
-                    loading = loading,
-                    onItemClick = onItemClick
-                )
-            }
-
-            item {
-                ReelNestContentRail(
-                    title = "Popular Series",
-                    items = popularSeries,
-                    loading = loading,
-                    onItemClick = onItemClick
-                )
+                ) { item ->
+                    ReelNestPoster(
+                        item = item,
+                        onClick = {
+                            onItemClick(item)
+                        }
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ReelNestSearchPage(
+private fun ReelNestHistoryScreen(
+    context: Context,
     onItemClick: (CatalogItem) -> Unit
 ) {
-    var query by remember {
-        mutableStateOf("")
+    var history by remember {
+        mutableStateOf(loadWatchHistory(context))
     }
 
-    var results by remember {
-        mutableStateOf<List<CatalogItem>>(emptyList())
-    }
-
-    var loading by remember {
+    var showClearConfirmation by remember {
         mutableStateOf(false)
     }
 
@@ -2794,449 +3291,361 @@ private fun ReelNestSearchPage(
         modifier = Modifier
             .fillMaxSize()
             .background(RN_DARK)
-            .padding(16.dp)
     ) {
-        Text(
-            text = "Search ReelNest",
-            color = Color.White,
-            fontSize = 25.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        Spacer(modifier = Modifier.height(14.dp))
-
-        OutlinedTextField(
-            value = query,
-            onValueChange = {
-                query = it
-            },
-            modifier = Modifier.fillMaxWidth(),
-            label = {
-                Text("Movies and series")
-            },
-            singleLine = true,
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = Color.White,
-                unfocusedTextColor = Color.White,
-                focusedBorderColor = RN_RED,
-                unfocusedBorderColor = Color.Gray,
-                focusedLabelColor = RN_RED,
-                unfocusedLabelColor = Color.LightGray
-            )
-        )
-
-        Button(
-            onClick = {
-                loading = true
-                results = emptyList()
-            },
-            enabled = query.isNotBlank() && !loading,
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(vertical = 10.dp),
-            colors = ButtonDefaults.buttonColors(
-                containerColor = RN_RED
-            )
-        ) {
-            Text("Search")
-        }
-
-        LaunchedEffect(loading) {
-            if (loading) {
-                try {
-                    results = tmdbSearch(query)
-                } catch (_: Exception) {
-                    results = emptyList()
-                } finally {
-                    loading = false
-                }
-            }
-        }
-
-        when {
-            loading -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator(color = RN_RED)
-                }
-            }
-
-            results.isEmpty() -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .weight(1f),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = "Search for a movie or series.",
-                        color = Color.LightGray
-                    )
-                }
-            }
-
-            else -> {
-                LazyColumn(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(
-                        items = results,
-                        key = {
-                            "${it.type}_${it.id}"
+        ReelNestHeader(
+            title = "Watch History",
+            subtitle = "${history.size} recently watched",
+            actions = {
+                if (history.isNotEmpty()) {
+                    IconButton(
+                        onClick = {
+                            showClearConfirmation = true
                         }
-                    ) { result ->
+                    ) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "Clear history",
+                            tint = RN_RED
+                        )
+                    }
+                }
+            }
+        )
+
+        if (history.isEmpty()) {
+            ReelNestEmptyState(
+                title = "No watch history",
+                description = "Your watched titles will appear here."
+            )
+        } else {
+            LazyColumn(
+                contentPadding = PaddingValues(16.dp)
+            ) {
+                items(
+                    items = history,
+                    key = {
+                        "${it.item.type}_${it.item.id}_${it.watchedAt}"
+                    }
+                ) { entry ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp)
+                            .clickable {
+                                onItemClick(entry.item)
+                            },
+                        colors = CardDefaults.cardColors(
+                            containerColor = RN_CARD
+                        )
+                    ) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
-                                .background(RN_CARD)
-                                .clickable {
-                                    onItemClick(result)
-                                }
-                                .padding(10.dp),
+                            modifier = Modifier.padding(10.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             AsyncImage(
-                                model = result.poster,
-                                contentDescription = result.name,
+                                model = entry.item.poster,
+                                contentDescription = entry.item.name,
                                 modifier = Modifier
-                                    .width(65.dp)
-                                    .height(95.dp)
+                                    .size(70.dp, 100.dp)
                                     .clip(RoundedCornerShape(8.dp)),
                                 contentScale = ContentScale.Crop
                             )
 
-                            Spacer(
-                                modifier = Modifier.width(12.dp)
-                            )
+                            Spacer(Modifier.width(12.dp))
 
-                            Column {
+                            Column(
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 Text(
-                                    text = result.name,
+                                    entry.item.name,
                                     color = Color.White,
                                     fontWeight = FontWeight.Bold
                                 )
 
-                                Text(
-                                    text = result.year,
-                                    color = Color.LightGray,
-                                    fontSize = 12.sp
-                                )
+                                if (entry.season > 0) {
+                                    Text(
+                                        "Season ${entry.season}, Episode ${entry.episode}",
+                                        color = Color.Gray,
+                                        fontSize = 11.sp
+                                    )
+                                }
 
                                 Text(
-                                    text = if (result.type == "tv") {
-                                        "Series"
-                                    } else {
-                                        "Movie"
-                                    },
+                                    "Resume position: ${entry.position / 60000} min",
                                     color = Color.LightGray,
-                                    fontSize = 12.sp
+                                    fontSize = 11.sp
                                 )
                             }
+
+                            Icon(
+                                Icons.Default.PlayArrow,
+                                contentDescription = "Open",
+                                tint = RN_RED
+                            )
                         }
                     }
                 }
             }
         }
     }
-}
 
-@Composable
-private fun ReelNestStreamDialog(
-    streams: List<StreamInfo>,
-    onSelect: (StreamInfo) -> Unit,
-    onDismiss: () -> Unit
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text("Available Streams")
-        },
-        text = {
-            if (streams.isEmpty()) {
+    if (showClearConfirmation) {
+        AlertDialog(
+            onDismissRequest = {
+                showClearConfirmation = false
+            },
+            containerColor = RN_CARD,
+            title = {
                 Text(
-                    "No compatible streams were found. Check your installed add-ons."
+                    "Clear watch history?",
+                    color = Color.White
                 )
-            } else {
-                Column(
-                    modifier = Modifier.heightIn(max = 420.dp)
-                ) {
-                    LazyColumn {
-                        items(
-                            items = streams,
-                            key = {
-                                "${it.addon}_${it.title}_${it.kind}_${it.url}"
-                            }
-                        ) { stream ->
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clickable {
-                                        onSelect(stream)
-                                    }
-                                    .padding(vertical = 10.dp)
-                            ) {
-                                Text(
-                                    text = stream.title,
-                                    fontWeight = FontWeight.Bold
-                                )
-
-                                Text(
-                                    text = stream.addon,
-                                    fontSize = 12.sp,
-                                    color = Color.Gray
-                                )
-
-                                Text(
-                                    text = streamStatusMessage(stream),
-                                    fontSize = 11.sp,
-                                    color = Color.Gray
-                                )
-                            }
-
-                            HorizontalDivider()
-                        }
+            },
+            text = {
+                Text(
+                    "This will remove all saved watch history.",
+                    color = Color.LightGray
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        clearWatchHistory(context)
+                        history = emptyList()
+                        showClearConfirmation = false
                     }
+                ) {
+                    Text(
+                        "Clear",
+                        color = RN_RED
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showClearConfirmation = false
+                    }
+                ) {
+                    Text(
+                        "Cancel",
+                        color = Color.LightGray
+                    )
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text("Close")
-            }
-        }
-    )
+        )
+    }
 }
 
-private data class ReelTheme(
-    val name: String,
-    val background: Color,
-    val card: Color,
-    val accent: Color
-)
-
-private val reelThemes = listOf(
-    ReelTheme(
-        "AMOLED Black",
-        Color.Black,
-        Color(0xFF171717),
-        Color(0xFF00C853)
-    ),
-    ReelTheme(
-        "Charcoal Dark",
-        Color(0xFF101014),
-        Color(0xFF24242D),
-        RN_RED
-    ),
-    ReelTheme(
-        "Light",
-        Color(0xFFF3F3F3),
-        Color.White,
-        Color(0xFF1565C0)
-    )
-)
-private val accentOptions = listOf(
-    "Green" to Color(0xFF00C853),
-    "Black" to Color(0xFF212121),
-    "Blue" to Color(0xFF1976D2),
-    "Yellow" to Color(0xFFFFC107),
-    "Brown" to Color(0xFF795548),
-    "Red" to Color(0xFFE50935)
-)
-
-private enum class ReelNestPage {
-    HOME,
-    DISCOVER,
-    MOVIES,
-    SERIES,
-    SEARCH,
-    ANIME,
-    FRANCHISES,
-    MY_LIST,
-    HISTORY,
-    ADDONS,
-    SETTINGS
-}
 @Composable
-private fun ReelNestAppearancePage(
-    selectedTheme: String,
-    selectedAccent: String,
-    onThemeSelected: (String) -> Unit,
-    onAccentSelected: (String) -> Unit
+private fun ReelNestAddonsScreen(
+    context: Context,
+    onBack: () -> Unit
 ) {
+    var addons by remember {
+        mutableStateOf(loadAddons(context))
+    }
+
+    var addonUrl by remember {
+        mutableStateOf("")
+    }
+
+    var installing by remember {
+        mutableStateOf(false)
+    }
+
+    var message by remember {
+        mutableStateOf("")
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(RN_DARK)
-            .verticalScroll(rememberScrollState())
-            .padding(18.dp)
     ) {
-        Text(
-            text = "Appearance",
-            color = Color.White,
-            fontSize = 27.sp,
-            fontWeight = FontWeight.Bold
+        ReelNestHeader(
+            title = "Add-ons",
+            subtitle = "Manage Stremio extensions",
+            onBack = onBack
         )
 
-        Text(
-            text = "Personalise the look of ReelNest.",
-            color = Color.LightGray,
-            modifier = Modifier.padding(
-                top = 6.dp,
-                bottom = 20.dp
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            OutlinedTextField(
+                value = addonUrl,
+                onValueChange = {
+                    addonUrl = it
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = {
+                    Text("Add-on manifest URL")
+                },
+                placeholder = {
+                    Text("https://example.com/manifest.json")
+                },
+                singleLine = true
             )
-        )
 
-        Text(
-            text = "Choose a theme",
-            color = Color.White,
-            fontSize = 19.sp,
-            fontWeight = FontWeight.Bold
-        )
+            Spacer(Modifier.height(8.dp))
 
-        Spacer(modifier = Modifier.height(12.dp))
+            Button(
+                onClick = {
+                    if (addonUrl.isNotBlank() && !installing) {
+                        installing = true
+                        message = ""
 
-        reelThemes.forEach { theme ->
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 10.dp)
-                    .clickable {
-                        onThemeSelected(theme.name)
-                    },
-                colors = CardDefaults.cardColors(
-                    containerColor = theme.card
+                        CoroutineScope(Dispatchers.IO).launch {
+                            try {
+                              installAddon(      
+                               context,
+                               addonUrl.trim()
+                             )
+
+                            val installed = true
+
+                                withContext(Dispatchers.Main) {
+                                    addons = loadAddons(context)
+                                    addonUrl = ""
+                                    message = if (installed) {
+                                        "Add-on installed successfully."
+                                    } else {
+                                        "Add-on is already installed."
+                                    }
+                                    installing = false
+                                }
+                            } catch (exception: Exception) {
+                                withContext(Dispatchers.Main) {
+                                    message = exception.message
+                                        ?: "Installation failed."
+                                    installing = false
+                                }
+                            }
+                        }
+                    }
+                },
+                enabled = addonUrl.isNotBlank() && !installing,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = RN_RED
                 )
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(15.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(theme.background)
-                    )
+                Text(
+                    if (installing) "Installing..." else "Install add-on"
+                )
+            }
 
-                    Spacer(modifier = Modifier.width(14.dp))
+            if (message.isNotBlank()) {
+                Text(
+                    message,
+                    color = Color.LightGray,
+                    fontSize = 12.sp
+                )
+            }
+        }
 
-                    Column(
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Text(
-                            text = theme.name,
-                            color = if (theme.name == "Light") {
-                                Color.Black
-                            } else {
-                                Color.White
-                            },
-                            fontWeight = FontWeight.Bold
-                        )
-
-                        Text(
-                            text = "Background and card style",
-                            color = if (theme.name == "Light") {
-                                Color.DarkGray
-                            } else {
-                                Color.LightGray
-                            },
-                            fontSize = 12.sp
-                        )
+        if (addons.isEmpty()) {
+            ReelNestEmptyState(
+                title = "No add-ons installed",
+                description = "Install a Stremio-compatible add-on using its manifest URL."
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(16.dp)
+            ) {
+                items(
+                    items = addons,
+                    key = {
+                        it.id
                     }
-
-                    if (selectedTheme == theme.name) {
-                        Icon(
-                            Icons.Default.CheckCircle,
-                            contentDescription = "Selected",
-                            tint = theme.accent
+                ) { addon ->
+                    Card(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 6.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = RN_CARD
                         )
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp)
+                        ) {
+                            Text(
+                                addon.name,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold
+                            )
+
+                            Text(
+                                "Version ${addon.version}",
+                                color = Color.Gray,
+                                fontSize = 11.sp
+                            )
+
+                            if (addon.description.isNotBlank()) {
+                                Text(
+                                    addon.description,
+                                    color = Color.LightGray,
+                                    fontSize = 12.sp
+                                )
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    if (addon.enabled) "Enabled" else "Disabled",
+                                    color = Color.LightGray,
+                                    modifier = Modifier.weight(1f)
+                                )
+
+                                Switch(
+                                    checked = addon.enabled,
+                                    onCheckedChange = { enabled ->
+                                        updateAddonEnabled(
+                                            context,
+                                            addon.id,
+                                            enabled
+                                        )
+                                        addons = loadAddons(context)
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedTrackColor = RN_RED
+                                    )
+                                )
+
+                                IconButton(
+                                    onClick = {
+                                        removeAddon(
+                                            context,
+                                            addon.id
+                                        )
+                                        addons = loadAddons(context)
+                                    }
+                                ) {
+                                    Icon(
+                                        Icons.Default.Delete,
+                                        contentDescription = "Remove add-on",
+                                        tint = RN_RED
+                                    )
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
-
-        Spacer(modifier = Modifier.height(20.dp))
-
-        Text(
-            text = "Accent colour",
-            color = Color.White,
-            fontSize = 19.sp,
-            fontWeight = FontWeight.Bold
-        )
-
-        Text(
-            text = "Choose your preferred highlight colour.",
-            color = Color.LightGray,
-            fontSize = 13.sp,
-            modifier = Modifier.padding(vertical = 8.dp)
-        )
-
-        accentOptions.forEach { option ->
-            FilterChip(
-                selected = selectedAccent == option.first,
-                onClick = {
-                    onAccentSelected(option.first)
-                },
-                label = {
-                    Text(option.first)
-                },
-                leadingIcon = {
-                    Box(
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .background(option.second)
-                    )
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(vertical = 4.dp)
-            )
-        }
-
-        Spacer(modifier = Modifier.height(20.dp))
-
-        Text(
-            text = "Your selections will be saved automatically.",
-            color = Color.LightGray,
-            fontSize = 12.sp
-        )
     }
 }
-
 class MainActivity : ComponentActivity() {
-
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        window.statusBarColor = android.graphics.Color.rgb(
-            16,
-            16,
-            20
-        )
-
-        window.navigationBarColor = android.graphics.Color.rgb(
-            16,
-            16,
-            20
-        )
-
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = RN_RED,
-                    background = RN_DARK,
-                    surface = RN_CARD
-                )
-            ) {
+            MaterialTheme {
                 ReelNestApp()
             }
         }
@@ -3246,52 +3655,9 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun ReelNestApp() {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val appearancePrefs = remember {
-    context.getSharedPreferences(
-        "reelnest_appearance",
-        Context.MODE_PRIVATE
-    )
-}
 
-var selectedTheme by remember {
-    mutableStateOf(
-        appearancePrefs.getString(
-            "theme",
-            "Charcoal Dark"
-        ) ?: "Charcoal Dark"
-    )
-}
-
-var selectedAccent by remember {
-    mutableStateOf(
-        appearancePrefs.getString(
-            "accent",
-            "Red"
-        ) ?: "Red"
-    )
-}
-
-LaunchedEffect(selectedTheme, selectedAccent) {
-    appearancePrefs.edit()
-        .putString("theme", selectedTheme)
-        .putString("accent", selectedAccent)
-        .apply()
-}
     var currentPage by remember {
-        mutableStateOf(ReelNestPage.HOME)
-    }
-
-    var addons by remember {
-        mutableStateOf(loadAddons(context))
-    }
-
-    var addonBusy by remember {
-        mutableStateOf(false)
-    }
-
-    var addonStatus by remember {
-        mutableStateOf("")
+        mutableStateOf("HOME")
     }
 
     var selectedItem by remember {
@@ -3306,152 +3672,184 @@ LaunchedEffect(selectedTheme, selectedAccent) {
         mutableStateOf<List<StreamInfo>>(emptyList())
     }
 
+    var loadingStreams by remember {
+        mutableStateOf(false)
+    }
+
+    var streamError by remember {
+        mutableStateOf("")
+    }
+
     var showStreamDialog by remember {
         mutableStateOf(false)
     }
 
-    var detailLoading by remember {
+    var isPlayerOpen by remember {
         mutableStateOf(false)
     }
 
-    var introFinished by remember {
+    var featuredMovies by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var popularMovies by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var popularSeries by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var trendingItems by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var searchQuery by remember {
+        mutableStateOf("")
+    }
+
+    var searchResults by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var searching by remember {
         mutableStateOf(false)
     }
 
-    var introSoundPlayed by remember {
-        mutableStateOf(false)
+    var homeLoading by remember {
+        mutableStateOf(true)
+    }
+
+    var homeError by remember {
+        mutableStateOf("")
+    }
+
+    fun navigate(page: String) {
+        currentPage = page
+        selectedItem = null
+        isPlayerOpen = false
+    }
+
+    fun openItem(item: CatalogItem) {
+        selectedItem = item
+        currentPage = "DETAIL"
+    }
+
+    fun startStreamSearch(item: CatalogItem) {
+        selectedItem = item
+        availableStreams = emptyList()
+        selectedStream = null
+        streamError = ""
+        loadingStreams = true
+        showStreamDialog = true
+
+        CoroutineScope(Dispatchers.Main).launch {
+            try {
+                val streams = withContext(Dispatchers.IO) {
+                    discoverAllStreams(
+                        context,
+                        item.type,
+                        item.imdbId.ifBlank {
+                            item.id
+                        }
+                    )
+                }
+
+                availableStreams = streams
+
+                if (streams.isEmpty()) {
+                    streamError =
+                        "No streams were returned by your enabled add-ons."
+                }
+            } catch (exception: Exception) {
+                streamError = exception.message
+                    ?: "Stream discovery failed."
+            }
+
+            loadingStreams = false
+        }
     }
 
     LaunchedEffect(Unit) {
-        if (!introSoundPlayed) {
-            introSoundPlayed = true
-            playEpicFantasySound()
-        }
+        homeLoading = true
+        homeError = ""
 
-        delay(350)
-        introFinished = true
-    }
-
-    fun updateAddonList() {
-        addons = loadAddons(context)
-    }
-
-    fun selectContent(item: CatalogItem) {
-        scope.launch {
-            selectedItem = item
-            detailLoading = true
-
-            try {
-                selectedItem = when (item.type) {
-                    "tv" -> tmdbSeriesDetails(item.id)
-                    "movie" -> tmdbMovieDetails(item.id)
-                    else -> item
-                }
-            } catch (_: Exception) {
-                selectedItem = item
-            } finally {
-                detailLoading = false
-            }
-        }
-    }
-
-    fun findContentStreams(item: CatalogItem) {
-        scope.launch {
-            detailLoading = true
-            availableStreams = emptyList()
-
-            try {
-                val streams = findStreams(
-                    addons,
-                    item
-                )
-
-                val imdbId = item.imdbId.ifBlank {
-                    resolveImdbId(item)
-                }
-
-                val mediaType = if (item.type == "tv") {
-                    "series"
-                } else {
-                    "movie"
-                }
-
-                val subtitles = if (imdbId.isNotBlank()) {
-                    collectAddonSubtitles(
-                        addons,
-                        item.copy(imdbId = imdbId),
-                        1,
-                        1
-                    )
-                } else {
-                    emptyList()
-                }
-
-                availableStreams = streams.map {
-                    it.copy(
-                        subtitles = combineSubtitles(
-                            it.subtitles,
-                            subtitles
-                        )
+        try {
+            coroutineScope {
+                val trending = async {
+                    tmdbList(
+                        "/trending/all/week",
+                        "&include_adult=false",
+                        "movie"
                     )
                 }
 
-                showStreamDialog = true
-            } catch (_: Exception) {
-                availableStreams = emptyList()
-                showStreamDialog = true
-            } finally {
-                detailLoading = false
+                val movies = async {
+                    tmdbList(
+                        "/movie/popular",
+                        "&include_adult=false",
+                        "movie"
+                    )
+                }
+
+                val series = async {
+                    tmdbList(
+                        "/tv/popular",
+                        "&include_adult=false",
+                        "tv"
+                    )
+                }
+
+                val nowPlaying = async {
+                    tmdbList(
+                        "/movie/now_playing",
+                        "&include_adult=false",
+                        "movie"
+                    )
+                }
+
+                trendingItems = trending.await()
+                popularMovies = movies.await()
+                popularSeries = series.await()
+                featuredMovies = nowPlaying.await()
             }
+        } catch (exception: Exception) {
+            homeError = exception.message
+                ?: "Unable to load the catalogue."
         }
+
+        homeLoading = false
     }
 
-    if (!introFinished) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(RN_DARK),
-            contentAlignment = Alignment.Center
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally
-            ) {
-                Text(
-                    text = "R",
-                    color = RN_RED,
-                    fontSize = 100.sp,
-                    fontWeight = FontWeight.ExtraBold
-                )
-
-                Text(
-                    text = "REELNEST",
-                    color = Color.White,
-                    fontSize = 21.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 5.sp
-                )
-
-                Spacer(
-                    modifier = Modifier.height(20.dp)
-                )
-
-                CircularProgressIndicator(
-                    color = RN_RED,
-                    strokeWidth = 2.dp
-                )
-            }
+    LaunchedEffect(searchQuery) {
+        if (searchQuery.isBlank()) {
+            searchResults = emptyList()
+            searching = false
+            return@LaunchedEffect
         }
 
-        return
+        searching = true
+
+        delay(400)
+
+        try {
+            searchResults = tmdbSearch(searchQuery)
+        } catch (_: Exception) {
+            searchResults = emptyList()
+        }
+
+        searching = false
     }
 
     BackHandler(
-        enabled = selectedStream != null ||
+        enabled = isPlayerOpen ||
             showStreamDialog ||
-            selectedItem != null
+            selectedItem != null ||
+            currentPage != "HOME"
     ) {
         when {
-            selectedStream != null -> {
+            isPlayerOpen -> {
+                isPlayerOpen = false
                 selectedStream = null
             }
 
@@ -3461,357 +3859,725 @@ LaunchedEffect(selectedTheme, selectedAccent) {
 
             selectedItem != null -> {
                 selectedItem = null
+                currentPage = "HOME"
+            }
+
+            currentPage != "HOME" -> {
+                currentPage = "HOME"
             }
         }
     }
 
-    when {
-        selectedStream != null -> {
-            ReelNestVideoPlayer(
-                stream = selectedStream!!,
-                onClose = {
-                    selectedStream = null
-                }
-            )
-        }
-
-        selectedItem != null -> {
-            ReelNestDetailPage(
-                item = selectedItem!!,
-                loading = detailLoading,
-                onPlay = { item ->
-                    if (item.trailer.isNotBlank()) {
-                        try {
-                            context.startActivity(
-                                Intent(
-                                    Intent.ACTION_VIEW,
-                                    Uri.parse(item.trailer)
-                                )
-                            )
-                        } catch (_: Exception) {
-                        }
-                    } else {
-                        findContentStreams(item)
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        when {
+            isPlayerOpen &&
+                selectedItem != null &&
+                selectedStream != null -> {
+                ReelNestPlayerScreen(
+                    item = selectedItem!!,
+                    stream = selectedStream!!,
+                    context = context,
+                    onBack = {
+                        isPlayerOpen = false
+                        selectedStream = null
                     }
-                },
-                onBack = {
-                    selectedItem = null
-                }
-            )
-        }
+                )
+            }
 
-        else -> {
-            Scaffold(
-                containerColor = RN_DARK,
-                bottomBar = {
-                    NavigationBar(
-                        containerColor = Color(0xFF18181F)
-                    ) {
-                        NavigationBarItem(
-                            selected = currentPage == ReelNestPage.HOME,
-                            onClick = {
-                                currentPage = ReelNestPage.HOME
-                            },
-                            icon = {
-                                Icon(
-                                    Icons.Default.Home,
-                                    contentDescription = "Home"
-                                )
-                            },
-                            label = {
-                                Text("Home")
-                            }
-                        )
-
-                        NavigationBarItem(
-                            selected = currentPage == ReelNestPage.SEARCH,
-                            onClick = {
-                                currentPage = ReelNestPage.SEARCH
-                            },
-                            icon = {
-                                Icon(
-                                    Icons.Default.Search,
-                                    contentDescription = "Search"
-                                )
-                            },
-                            label = {
-                                Text("Search")
-                            }
-                        )
-
-                        NavigationBarItem(
-                            selected = currentPage == ReelNestPage.ANIME,
-                            onClick = {
-                                currentPage = ReelNestPage.ANIME
-                            },
-                            icon = {
-                                Icon(
-                                    Icons.Default.Animation,
-                                    contentDescription = "Anime"
-                                )
-                            },
-                            label = {
-                                Text("Anime")
-                            }
-                        )
-
-                        NavigationBarItem(
-                            selected = currentPage == ReelNestPage.FRANCHISES,
-                            onClick = {
-                                currentPage = ReelNestPage.FRANCHISES
-                            },
-                            icon = {
-                                Icon(
-                                    Icons.Default.Collections,
-                                    contentDescription = "Franchises"
-                                )
-                            },
-                            label = {
-                                Text("Universes")
-                            }
-                        )
-
-                        NavigationBarItem(
-                            selected = currentPage == ReelNestPage.ADDONS,
-                            onClick = {
-                                currentPage = ReelNestPage.ADDONS
-                                updateAddonList()
-                            },
-                            icon = {
-                                Icon(
-                                    Icons.Default.Extension,
-                                    contentDescription = "Add-ons"
-                                )
-                            },
-                            label = {
-                                Text("Add-ons")
-                            }
-                        )
-                        NavigationBarItem(
-    selected = currentPage == ReelNestPage.SETTINGS,
-    onClick = {
-        currentPage = ReelNestPage.SETTINGS
-    },
-    icon = {
-        Icon(
-            Icons.Default.Settings,
-            contentDescription = "Settings"
-        )
-    },
-    label = {
-        Text("Settings")
-    }
-)
+            selectedItem != null -> {
+                ReelNestDetailScreen(
+                    item = selectedItem!!,
+                    context = context,
+                    onBack = {
+                        selectedItem = null
+                        currentPage = "HOME"
+                    },
+                    onPlay = { item ->
+                        startStreamSearch(item)
                     }
-                }
-            ) { padding ->
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(padding)
+                )
+            }
+
+            else -> {
+                Column(
+                    modifier = Modifier.fillMaxSize()
                 ) {
-                    when (currentPage) {
-                        ReelNestPage.HOME -> {
-                            ReelNestHomePage(
-                                onItemClick = ::selectContent
-                            )
-                        }
-ReelNestPage.DISCOVER,
-ReelNestPage.MOVIES,
-ReelNestPage.SERIES -> {
-ReelNestBrowsePage(
-page = currentPage,
-onItemClick = ::selectContent
-    )
-}
+                    Box(
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        when (currentPage) {
+                            "HOME" -> {
+                                HomeScreen(
+                                    featuredMovies = featuredMovies,
+                                    trendingItems = trendingItems,
+                                    popularMovies = popularMovies,
+                                    popularSeries = popularSeries,
+                                    loading = homeLoading,
+                                    error = homeError,
+                                    onItemClick = ::openItem,
+                                    onPlay = ::startStreamSearch,
+                                    onNavigate = ::navigate
+                                )
+                            }
 
-                            ReelNestPage.SEARCH -> {
-                            ReelNestSearchPage(
-                                onItemClick = ::selectContent
-                            )
-                        }
+                            "DISCOVER" -> {
+                                DiscoverScreen(
+                                    onItemClick = ::openItem
+                                )
+                            }
 
-                        ReelNestPage.ANIME -> {
-                            ReelNestAnimePage(
-                                onItemClick = ::selectContent
-                            )
-                        }
+                            "MOVIES" -> {
+                                BrowseScreen(
+                                    title = "Movies",
+                                    endpoint = "/movie/popular",
+                                    type = "movie",
+                                    onItemClick = ::openItem
+                                )
+                            }
 
-                        ReelNestPage.FRANCHISES -> {
-                            ReelNestFranchisePage(
-                                onItemClick = ::selectContent
-                            )
-                        }
+                            "SERIES" -> {
+                                BrowseScreen(
+                                    title = "Series",
+                                    endpoint = "/tv/popular",
+                                    type = "tv",
+                                    onItemClick = ::openItem
+                                )
+                            }
 
-                        ReelNestPage.ADDONS -> {
-                            AddonsPage(
-                                addons = addons,
-                                busy = addonBusy,
-                                status = addonStatus,
-                                onInstall = { url ->
-                                    scope.launch {
-                                        addonBusy = true
-                                        addonStatus = "Installing add-on..."
+                            "SEARCH" -> {
+                                SearchScreen(
+                                    query = searchQuery,
+                                    onQueryChange = {
+                                        searchQuery = it
+                                    },
+                                    results = searchResults,
+                                    loading = searching,
+                                    onItemClick = ::openItem
+                                )
+                            }
 
-                                        try {
-                                            val addon = installAddon(
-                                                context,
-                                                url
-                                            )
-
-                                            updateAddonList()
-
-                                            addonStatus =
-                                                "${addon.name} installed successfully."
-                                        } catch (error: Exception) {
-                                            addonStatus =
-                                                error.message
-                                                    ?: "Installation failed."
-                                        } finally {
-                                            addonBusy = false
-                                        }
+                            "ANIME" -> {
+                                AnimeHubScreen(
+                                    onItemClick = ::openItem,
+                                    onBack = {
+                                        currentPage = "HOME"
                                     }
-                                },
-                                onRemove = { addon ->
-                                    removeAddon(
-                                        context,
-                                        addon.id
-                                    )
+                                )
+                            }
 
-                                    updateAddonList()
-                                    addonStatus =
-                                        "${addon.name} removed."
-                                },
-                                onToggle = { addon, enabled ->
-                                    updateAddonEnabled(
-                                        context,
-                                        addon.id,
-                                        enabled
-                                    )
+                            "FRANCHISES" -> {
+                                FranchiseScreen(
+                                    onItemClick = ::openItem,
+                                    onBack = {
+                                        currentPage = "HOME"
+                                    }
+                                )
+                            }
 
-                                    updateAddonList()
-                                },
-                                onRefresh = { addon ->
-                                    scope.launch {
-                                        
-when (currentPage) {
-    ReelNestPage.HOME -> {
-        ReelNestHomePage(
-            onItemClick = ::selectContent
-        )
-    }
+                            "MY_LIST" -> {
+                                ReelNestMyListScreen(
+                                    context = context,
+                                    onItemClick = ::openItem
+                                )
+                            }
 
-    ReelNestPage.DISCOVER,
-    ReelNestPage.MOVIES,
-    ReelNestPage.SERIES -> {
-        ReelNestBrowsePage(
-            page = currentPage,
-            onItemClick = ::selectContent
-        )
-    }
+                            "HISTORY" -> {
+                                ReelNestHistoryScreen(
+                                    context = context,
+                                    onItemClick = ::openItem
+                                )
+                            }
 
-    ReelNestPage.SEARCH -> {
-        ReelNestSearchPage(
-            onItemClick = ::selectContent
-        )
-    }
+                            "ADDONS" -> {
+                                ReelNestAddonsScreen(
+                                    context = context,
+                                    onBack = {
+                                        currentPage = "HOME"
+                                    }
+                                )
+                            }
 
-    ReelNestPage.ANIME -> {
-        ReelNestAnimePage(
-            onItemClick = ::selectContent
-        )
-    }
+                            "SETTINGS" -> {
+                                ReelNestSettingsScreen(
+                                    context = context,
+                                    onBack = {
+                                        currentPage = "HOME"
+                                    }
+                                )
+                            }
 
-    ReelNestPage.FRANCHISES -> {
-        ReelNestFranchisePage(
-            onItemClick = ::selectContent
-        )
-    }
-
-    ReelNestPage.ADDONS -> {
-        AddonsPage(
-            addons = addons,
-            busy = addonBusy,
-            status = addonStatus,
-            onInstall = { url ->
-                scope.launch {
-                    addonBusy = true
-                    addonStatus = "Installing add-on..."
-
-                    try {
-                        val addon = installAddon(context, url)
-                        updateAddonList()
-                        addonStatus = "${addon.name} installed successfully."
-                    } catch (error: Exception) {
-                        addonStatus = error.message
-                            ?: "Installation failed."
-                    } finally {
-                        addonBusy = false
+                            else -> {
+                                HomeScreen(
+                                    featuredMovies = featuredMovies,
+                                    trendingItems = trendingItems,
+                                    popularMovies = popularMovies,
+                                    popularSeries = popularSeries,
+                                    loading = homeLoading,
+                                    error = homeError,
+                                    onItemClick = ::openItem,
+                                    onPlay = ::startStreamSearch,
+                                    onNavigate = ::navigate
+                                )
+                            }
+                        }
                     }
-                }
-            },
-            onRemove = { addon ->
-                removeAddon(context, addon.id)
-                updateAddonList()
-                addonStatus = "${addon.name} removed."
-            },
-            onToggle = { addon, enabled ->
-                updateAddonEnabled(context, addon.id, enabled)
-                updateAddonList()
-            },
-            onRefresh = { addon ->
-                scope.launch {
-                    addonBusy = true
-                    addonStatus = "Refreshing ${addon.name}..."
 
-                    try {
-                        refreshAddon(context, addon)
-                        updateAddonList()
-                        addonStatus = "${addon.name} refreshed."
-                    } catch (error: Exception) {
-                        addonStatus = error.message
-                            ?: "Refresh failed."
-                    } finally {
-                        addonBusy = false
+                    if (
+                        currentPage != "ANIME" &&
+                        currentPage != "FRANCHISES" &&
+                        currentPage != "ADDONS" &&
+                        currentPage != "SETTINGS"
+                    ) {
+                        ReelNestBottomNavigation(
+                            currentPage = currentPage,
+                            onNavigate = ::navigate
+                        )
                     }
                 }
             }
-        )
+        }
     }
-
-    ReelNestPage.SETTINGS -> {
-        ReelNestAppearancePage(
-            selectedTheme = selectedTheme,
-            selectedAccent = selectedAccent,
-
 
     if (showStreamDialog) {
-        ReelNestStreamDialog(
-            streams = availableStreams,
-            onSelect = { stream ->
+        AlertDialog(
+            onDismissRequest = {
                 showStreamDialog = false
-
+            },
+            containerColor = RN_CARD,
+            title = {
+                Text(
+                    "Available streams",
+                    color = Color.White
+                )
+            },
+            text = {
                 when {
-                    canPlayDirectly(stream) -> {
-                        selectedStream = stream
+                    loadingStreams -> {
+                        Column(
+                            horizontalAlignment =
+                                Alignment.CenterHorizontally
+                        ) {
+                            CircularProgressIndicator(
+                                color = RN_RED
+                            )
+
+                            Spacer(Modifier.height(12.dp))
+
+                            Text(
+                                "Searching installed add-ons...",
+                                color = Color.LightGray
+                            )
+                        }
                     }
 
-                    streamRequiresExternalApp(stream) -> {
-                        openExternalStream(
-                            context,
-                            stream
+                    availableStreams.isNotEmpty() -> {
+                        LazyColumn(
+                            modifier = Modifier.heightIn(
+                                max = 380.dp
+                            )
+                        ) {
+                            items(
+                                availableStreams
+                            ) { stream ->
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clickable {
+                                            if (
+                                                stream.url.isNotBlank()
+                                            ) {
+                                                selectedStream = stream
+                                                showStreamDialog = false
+                                                isPlayerOpen = true
+                                            } else {
+                                                streamError =
+                                                    "This result requires an external player or link."
+                                            }
+                                        }
+                                        .padding(vertical = 10.dp)
+                                ) {
+                                    Text(
+                                        stream.title,
+                                        color = Color.White,
+                                        fontWeight = FontWeight.Bold
+                                    )
+
+                                    Text(
+                                        stream.addon,
+                                        color = Color.Gray,
+                                        fontSize = 11.sp
+                                    )
+
+                                    Divider(
+                                        color = Color.DarkGray
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    else -> {
+                        Text(
+                            streamError.ifBlank {
+                                "No streams available."
+                            },
+                            color = Color.LightGray
                         )
-                    }
-
-                    streamRequiresTorrentEngine(stream) -> {
-                        availableStreams = availableStreams
                     }
                 }
             },
-            onDismiss = {
-                showStreamDialog = false
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showStreamDialog = false
+                    }
+                ) {
+                    Text(
+                        "Close",
+                        color = RN_RED
+                    )
+                }
+            },
+            dismissButton = {
+                if (
+                    !loadingStreams &&
+                    availableStreams.isEmpty()
+                ) {
+                    TextButton(
+                        onClick = {
+                            selectedItem?.let {
+                                startStreamSearch(it)
+                            }
+                        }
+                    ) {
+                        Text(
+                            "Retry",
+                            color = Color.LightGray
+                        )
+                    }
+                }
             }
         )
     }
 }
 
+@Composable
+private fun HomeScreen(
+    featuredMovies: List<CatalogItem>,
+    trendingItems: List<CatalogItem>,
+    popularMovies: List<CatalogItem>,
+    popularSeries: List<CatalogItem>,
+    loading: Boolean,
+    error: String,
+    onItemClick: (CatalogItem) -> Unit,
+    onPlay: (CatalogItem) -> Unit,
+    onNavigate: (String) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        horizontal = 16.dp,
+                        vertical = 14.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Reel",
+                    color = Color.White,
+                    fontSize = 27.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+
+                Text(
+                    "Nest",
+                    color = RN_RED,
+                    fontSize = 27.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+
+                Spacer(Modifier.weight(1f))
+
+                IconButton(
+                    onClick = {
+                        onNavigate("SEARCH")
+                    }
+                ) {
+                    Icon(
+                        Icons.Default.Search,
+                        contentDescription = "Search",
+                        tint = Color.White
+                    )
+                }
+            }
+        }
+
+        if (loading) {
+            item {
+                ReelNestLoading()
+            }
+        } else {
+            item {
+                ReelNestHero(
+                    item = featuredMovies.firstOrNull()
+                        ?: trendingItems.firstOrNull(),
+                    onPlay = onPlay,
+                    onDetails = onItemClick
+                )
+            }
+
+            item {
+                ReelNestContentRow(
+                    title = "Trending This Week",
+                    items = trendingItems,
+                    onItemClick = onItemClick
+                )
+            }
+
+            item {
+                ReelNestContentRow(
+                    title = "Popular Movies",
+                    items = popularMovies,
+                    onItemClick = onItemClick,
+                    onSeeAll = {
+                        onNavigate("MOVIES")
+                    }
+                )
+            }
+
+            item {
+                ReelNestContentRow(
+                    title = "Popular Series",
+                    items = popularSeries,
+                    onItemClick = onItemClick,
+                    onSeeAll = {
+                        onNavigate("SERIES")
+                    }
+                )
+            }
+
+            item {
+                ReelNestSectionTitle(
+                    "Explore ReelNest"
+                )
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement =
+                        Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            onNavigate("ANIME")
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = RN_RED
+                        ),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Anime")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            onNavigate("FRANCHISES")
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            "Franchises",
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    horizontalArrangement =
+                        Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = {
+                            onNavigate("HISTORY")
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            "History",
+                            color = Color.White
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            onNavigate("ADDONS")
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            "Add-ons",
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
+
+        if (error.isNotBlank()) {
+            item {
+                Text(
+                    error,
+                    color = Color.Red,
+                    modifier = Modifier.padding(16.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DiscoverScreen(
+    onItemClick: (CatalogItem) -> Unit
+) {
+    var trending by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var topMovies by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var topSeries by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var loading by remember {
+        mutableStateOf(true)
+    }
+
+    LaunchedEffect(Unit) {
+        try {
+            coroutineScope {
+                val trend = async {
+                    tmdbList(
+                        "/trending/all/week",
+                        "&include_adult=false",
+                        "movie"
+                    )
+                }
+
+                val movies = async {
+                    tmdbList(
+                        "/movie/top_rated",
+                        "&include_adult=false",
+                        "movie"
+                    )
+                }
+
+                val series = async {
+                    tmdbList(
+                        "/tv/top_rated",
+                        "&include_adult=false",
+                        "tv"
+                    )
+                }
+
+                trending = trend.await()
+                topMovies = movies.await()
+                topSeries = series.await()
+            }
+        } catch (_: Exception) {
+            // Keep the screen usable if one catalogue request fails.
+        }
+
+        loading = false
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        ReelNestHeader(
+            title = "Discover",
+            subtitle = "Find something worth watching"
+        )
+
+        if (loading) {
+            ReelNestLoading()
+        } else {
+            LazyColumn {
+                item {
+                    ReelNestContentRow(
+                        "Trending",
+                        trending,
+                        onItemClick
+                    )
+                }
+
+                item {
+                    ReelNestContentRow(
+                        "Top Rated Movies",
+                        topMovies,
+                        onItemClick
+                    )
+                }
+
+                item {
+                    ReelNestContentRow(
+                        "Top Rated Series",
+                        topSeries,
+                        onItemClick
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrowseScreen(
+    title: String,
+    endpoint: String,
+    type: String,
+    onItemClick: (CatalogItem) -> Unit
+) {
+    var items by remember {
+        mutableStateOf<List<CatalogItem>>(emptyList())
+    }
+
+    var loading by remember {
+        mutableStateOf(true)
+    }
+
+    LaunchedEffect(endpoint) {
+        loading = true
+
+        try {
+            items = tmdbList(
+                endpoint,
+                "&include_adult=false",
+                type
+            )
+        } catch (_: Exception) {
+            items = emptyList()
+        }
+
+        loading = false
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        ReelNestHeader(
+            title = title,
+            subtitle = "Explore the catalogue"
+        )
+
+        if (loading) {
+            ReelNestLoading()
+        } else {
+            ReelNestCatalogGrid(
+                items = items,
+                onItemClick = onItemClick
+            )
+        }
+    }
+}
+
+@Composable
+private fun SearchScreen(
+    query: String,
+    onQueryChange: (String) -> Unit,
+    results: List<CatalogItem>,
+    loading: Boolean,
+    onItemClick: (CatalogItem) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        ReelNestHeader(
+            title = "Search",
+            subtitle = "Find movies and series"
+        )
+
+        OutlinedTextField(
+            value = query,
+            onValueChange = onQueryChange,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp),
+            singleLine = true,
+            leadingIcon = {
+                Icon(
+                    Icons.Default.Search,
+                    contentDescription = null
+                )
+            },
+            trailingIcon = {
+                if (query.isNotBlank()) {
+                    IconButton(
+                        onClick = {
+                            onQueryChange("")
+                        }
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Clear search"
+                        )
+                    }
+                }
+            },
+            placeholder = {
+                Text("Search movies and series...")
+            }
+        )
+
+        when {
+            query.isBlank() -> {
+                ReelNestEmptyState(
+                    title = "Start searching",
+                    description = "Enter a title to discover movies and series."
+                )
+            }
+
+            loading -> {
+                ReelNestLoading("Searching...")
+            }
+
+            results.isEmpty() -> {
+                ReelNestEmptyState(
+                    title = "No results found",
+                    description = "Try another title or spelling."
+                )
+            }
+
+            else -> {
+                ReelNestCatalogGrid(
+                    items = results,
+                    onItemClick = onItemClick
+                )
+            }
+        }
+    }
+}
