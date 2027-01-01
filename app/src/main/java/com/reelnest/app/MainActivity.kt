@@ -3062,8 +3062,155 @@ private enum class ReelNestPage {
     ADDONS,
     SETTINGS
 }
+@Composable
+private fun ReelNestAppearancePage(
+    selectedTheme: String,
+    selectedAccent: String,
+    onThemeSelected: (String) -> Unit,
+    onAccentSelected: (String) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+            .verticalScroll(rememberScrollState())
+            .padding(18.dp)
+    ) {
+        Text(
+            text = "Appearance",
+            color = Color.White,
+            fontSize = 27.sp,
+            fontWeight = FontWeight.Bold
+        )
 
+        Text(
+            text = "Personalise the look of ReelNest.",
+            color = Color.LightGray,
+            modifier = Modifier.padding(
+                top = 6.dp,
+                bottom = 20.dp
+            )
+        )
 
+        Text(
+            text = "Choose a theme",
+            color = Color.White,
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold
+        )
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        reelThemes.forEach { theme ->
+            Card(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 10.dp)
+                    .clickable {
+                        onThemeSelected(theme.name)
+                    },
+                colors = CardDefaults.cardColors(
+                    containerColor = theme.card
+                )
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(15.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(42.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(theme.background)
+                    )
+
+                    Spacer(modifier = Modifier.width(14.dp))
+
+                    Column(
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            text = theme.name,
+                            color = if (theme.name == "Light") {
+                                Color.Black
+                            } else {
+                                Color.White
+                            },
+                            fontWeight = FontWeight.Bold
+                        )
+
+                        Text(
+                            text = "Background and card style",
+                            color = if (theme.name == "Light") {
+                                Color.DarkGray
+                            } else {
+                                Color.LightGray
+                            },
+                            fontSize = 12.sp
+                        )
+                    }
+
+                    if (selectedTheme == theme.name) {
+                        Icon(
+                            Icons.Default.CheckCircle,
+                            contentDescription = "Selected",
+                            tint = theme.accent
+                        )
+                    }
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Text(
+            text = "Accent colour",
+            color = Color.White,
+            fontSize = 19.sp,
+            fontWeight = FontWeight.Bold
+        )
+
+        Text(
+            text = "Choose your preferred highlight colour.",
+            color = Color.LightGray,
+            fontSize = 13.sp,
+            modifier = Modifier.padding(vertical = 8.dp)
+        )
+
+        accentOptions.forEach { option ->
+            FilterChip(
+                selected = selectedAccent == option.first,
+                onClick = {
+                    onAccentSelected(option.first)
+                },
+                label = {
+                    Text(option.first)
+                },
+                leadingIcon = {
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(option.second)
+                    )
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 4.dp)
+            )
+        }
+
+        Spacer(modifier = Modifier.height(20.dp))
+
+        Text(
+            text = "Your selections will be saved automatically.",
+            color = Color.LightGray,
+            fontSize = 12.sp
+        )
+    }
+}
 
 class MainActivity : ComponentActivity() {
 
@@ -3100,7 +3247,37 @@ class MainActivity : ComponentActivity() {
 private fun ReelNestApp() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val appearancePrefs = remember {
+    context.getSharedPreferences(
+        "reelnest_appearance",
+        Context.MODE_PRIVATE
+    )
+}
 
+var selectedTheme by remember {
+    mutableStateOf(
+        appearancePrefs.getString(
+            "theme",
+            "Charcoal Dark"
+        ) ?: "Charcoal Dark"
+    )
+}
+
+var selectedAccent by remember {
+    mutableStateOf(
+        appearancePrefs.getString(
+            "accent",
+            "Red"
+        ) ?: "Red"
+    )
+}
+
+LaunchedEffect(selectedTheme, selectedAccent) {
+    appearancePrefs.edit()
+        .putString("theme", selectedTheme)
+        .putString("accent", selectedAccent)
+        .apply()
+}
     var currentPage by remember {
         mutableStateOf(ReelNestPage.HOME)
     }
@@ -3410,6 +3587,21 @@ private fun ReelNestApp() {
                                 Text("Add-ons")
                             }
                         )
+                        NavigationBarItem(
+    selected = currentPage == ReelNestPage.SETTINGS,
+    onClick = {
+        currentPage = ReelNestPage.SETTINGS
+    },
+    icon = {
+        Icon(
+            Icons.Default.Settings,
+            contentDescription = "Settings"
+        )
+    },
+    label = {
+        Text("Settings")
+    }
+)
                     }
                 }
             ) { padding ->
@@ -3525,7 +3717,18 @@ onItemClick = ::selectContent
                                     }
                                 }
                             )
-                        }
+                            ReelNestPage.SETTINGS -> {
+    ReelNestAppearancePage(
+        selectedTheme = selectedTheme,
+        selectedAccent = selectedAccent,
+        onThemeSelected = {
+            selectedTheme = it
+        },
+        onAccentSelected = {
+            selectedAccent = it
+        }
+    )
+                            }
                            else -> {
                             ReelNestHomePage(
                                 onItemClick = ::selectContent
