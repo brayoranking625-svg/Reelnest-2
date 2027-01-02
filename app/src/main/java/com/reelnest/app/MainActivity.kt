@@ -173,16 +173,18 @@ private fun requestJson(
     address: String,
     headers: Map<String, String> = emptyMap()
 ): JSONObject {
-    val connection = URL(address).openConnection() as HttpURLConnection
+    val connection =
+        URL(address).openConnection() as HttpURLConnection
 
     try {
         connection.requestMethod = "GET"
         connection.connectTimeout = 15000
         connection.readTimeout = 20000
         connection.instanceFollowRedirects = true
+
         connection.setRequestProperty(
             "User-Agent",
-            "ReelNest/1.9.2 Android"
+            "ReelNest/1.9.4 Android"
         )
         connection.setRequestProperty(
             "Accept",
@@ -221,16 +223,18 @@ private fun requestText(
     address: String,
     headers: Map<String, String> = emptyMap()
 ): String {
-    val connection = URL(address).openConnection() as HttpURLConnection
+    val connection =
+        URL(address).openConnection() as HttpURLConnection
 
     try {
         connection.requestMethod = "GET"
         connection.connectTimeout = 15000
         connection.readTimeout = 20000
         connection.instanceFollowRedirects = true
+
         connection.setRequestProperty(
             "User-Agent",
-            "ReelNest/1.9.2 Android"
+            "ReelNest/1.9.4 Android"
         )
 
         headers.forEach { (key, value) ->
@@ -357,7 +361,6 @@ private suspend fun installAddon(
     manifestUrl: String
 ): AddonInfo = withContext(Dispatchers.IO) {
     val cleanUrl = normalizeAddonUrl(manifestUrl)
-
     val manifest = requestJson(cleanUrl)
 
     val addonId = safeString(manifest, "id")
@@ -526,8 +529,32 @@ private fun parseTmdbItem(
         } else {
             ""
         },
-        genres = genres
+        genres = genres,
+        imdbId = safeString(json, "imdb_id")
     )
+}
+
+private suspend fun resolveTmdbImdbId(
+    mediaType: String,
+    tmdbId: String
+): String = withContext(Dispatchers.IO) {
+    if (tmdbId.isBlank()) return@withContext ""
+
+    val endpoint = when (mediaType.lowercase()) {
+        "movie" -> "/movie/$tmdbId/external_ids"
+        "tv" -> "/tv/$tmdbId/external_ids"
+        else -> return@withContext ""
+    }
+
+    try {
+        val response = requestJson(
+            tmdbAddress(endpoint)
+        )
+
+        safeString(response, "imdb_id")
+    } catch (_: Exception) {
+        ""
+    }
 }
 
 private suspend fun tmdbList(
@@ -575,6 +602,11 @@ private suspend fun tmdbMovieDetails(
         tmdbAddress("/movie/$movieId/videos")
     )
 
+    val imdbId = resolveTmdbImdbId(
+        "movie",
+        movieId
+    )
+
     val cast = mutableListOf<Pair<String, String>>()
     val castArray = credits.optJSONArray("cast")
 
@@ -612,7 +644,8 @@ private suspend fun tmdbMovieDetails(
 
     parseTmdbItem(details, "movie").copy(
         cast = cast,
-        trailer = trailer
+        trailer = trailer,
+        imdbId = imdbId
     )
 }
 
@@ -629,6 +662,11 @@ private suspend fun tmdbSeriesDetails(
 
     val videos = requestJson(
         tmdbAddress("/tv/$seriesId/videos")
+    )
+
+    val imdbId = resolveTmdbImdbId(
+        "tv",
+        seriesId
     )
 
     val cast = mutableListOf<Pair<String, String>>()
@@ -668,7 +706,8 @@ private suspend fun tmdbSeriesDetails(
 
     parseTmdbItem(details, "tv").copy(
         cast = cast,
-        trailer = trailer
+        trailer = trailer,
+        imdbId = imdbId
     )
 }
 
@@ -893,12 +932,7 @@ private fun parseStremioStreams(
     for (i in 0 until array.length()) {
         val item = array.optJSONObject(i) ?: continue
 
-        val name = safeString(
-            item,
-            "name",
-            addonName
-        )
-                val title = safeString(
+        val title = safeString(
             item,
             "title",
             safeString(item, "description", "Available stream")
@@ -914,7 +948,10 @@ private fun parseStremioStreams(
         val mimeType = safeString(
             item,
             "mimeType",
-            safeString(behaviorHints ?: JSONObject(), "mimeType")
+            safeString(
+                behaviorHints ?: JSONObject(),
+                "mimeType"
+            )
         )
 
         val subtitles = mutableListOf<SubtitleInfo>()
@@ -953,6 +990,7 @@ private fun parseStremioStreams(
 
         val streamUrl = when {
             url.isNotBlank() -> url
+
             infoHash.isNotBlank() -> {
                 val index = if (fileIdx >= 0) {
                     "&fileIdx=$fileIdx"
@@ -962,6 +1000,7 @@ private fun parseStremioStreams(
 
                 "magnet:?xt=urn:btih:$infoHash$index"
             }
+
             else -> ""
         }
 
@@ -1214,6 +1253,7 @@ private fun saveWatchHistory(
             put("backdrop", entry.item.backdrop)
             put("overview", entry.item.overview)
             put("rating", entry.item.rating)
+            put("imdbId", entry.item.imdbId)
             put("season", entry.season)
             put("episode", entry.episode)
             put("position", entry.position)
@@ -1261,7 +1301,8 @@ private fun loadWatchHistory(
                 poster = safeString(json, "poster"),
                 backdrop = safeString(json, "backdrop"),
                 overview = safeString(json, "overview"),
-                rating = safeString(json, "rating")
+                rating = safeString(json, "rating"),
+                imdbId = safeString(json, "imdbId")
             )
 
             history.add(
@@ -1328,6 +1369,7 @@ private fun clearPlaybackPosition(
         .remove("${key}_duration")
         .apply()
 }
+
 @Composable
 private fun ReelNestBackground(
     content: @Composable BoxScope.() -> Unit
@@ -1841,7 +1883,9 @@ private fun ReelNestCatalogGrid(
             )
         }
     }
-}private val MARVEL_COLLECTION_IDS = listOf(
+}
+
+private val MARVEL_COLLECTION_IDS = listOf(
     "86311",
     "131292"
 )
@@ -2083,8 +2127,8 @@ private fun AnimeHubScreen(
     }
 
     if (adultConfirmed && showAdultCategory) {
-        // The adult category remains separate from general recommendations.
-        // No explicit artwork or previews are loaded here.
+        // Adult category content will be added in the dedicated
+        // age-gated screen implementation.
     }
 }
 
@@ -2243,6 +2287,7 @@ private fun FranchiseScreen(
         }
     }
 }
+
 @Composable
 private fun ReelNestDetailScreen(
     item: CatalogItem,
@@ -2329,6 +2374,7 @@ private fun ReelNestDetailScreen(
 
         loading = false
     }
+}
 
     LaunchedEffect(item.id, selectedSeason) {
         if (item.type != "tv") return@LaunchedEffect
@@ -2833,6 +2879,7 @@ private fun ReelNestPlayerScreen(
         }
     }
 }
+
 private data class ReelNestSettings(
     val autoplay: Boolean = true,
     val subtitlesEnabled: Boolean = true,
@@ -2907,42 +2954,28 @@ private fun ReelNestSettingsScreen(
     fun updateSettings(updated: ReelNestSettings) {
         settings = updated
 
-        saveReelNestSetting(
-            context,
-            "autoplay",
-            updated.autoplay
-        )
-
+        saveReelNestSetting(context, "autoplay", updated.autoplay)
         saveReelNestSetting(
             context,
             "subtitles_enabled",
             updated.subtitlesEnabled
         )
-
         saveReelNestSetting(
             context,
             "subtitle_language",
             updated.subtitleLanguage
         )
-
         saveReelNestSetting(
             context,
             "subtitle_size",
             updated.subtitleSize
         )
-
         saveReelNestSetting(
             context,
             "playback_quality",
             updated.playbackQuality
         )
-
-        saveReelNestSetting(
-            context,
-            "accent",
-            updated.accent
-        )
-
+        saveReelNestSetting(context, "accent", updated.accent)
         saveReelNestSetting(
             context,
             "dark_mode",
@@ -3499,12 +3532,12 @@ private fun ReelNestAddonsScreen(
 
                         CoroutineScope(Dispatchers.IO).launch {
                             try {
-                              installAddon(      
-                               context,
-                               addonUrl.trim()
-                             )
+                                installAddon(
+                                    context,
+                                    addonUrl.trim()
+                                )
 
-                            val installed = true
+                                val installed = true
 
                                 withContext(Dispatchers.Main) {
                                     addons = loadAddons(context)
@@ -3640,6 +3673,7 @@ private fun ReelNestAddonsScreen(
         }
     }
 }
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -4177,6 +4211,7 @@ private fun HomeScreen(
     onPlay: (CatalogItem) -> Unit,
     onNavigate: (String) -> Unit
 ) {
+
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
@@ -4581,3 +4616,5 @@ private fun SearchScreen(
         }
     }
 }
+
+
