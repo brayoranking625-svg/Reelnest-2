@@ -1665,7 +1665,7 @@ private fun ReelNestHero(
                     onClick = {
                         onDetails(item)
                     }
-                ) {
+                ) 
                     Text(
                         "More info",
                         color = Color.White
@@ -4373,6 +4373,138 @@ private fun HomeScreen(
                     ) {
                         Text(
                             "Franchises",
+
+@Composable
+private fun HomeScreen(
+    featuredMovies: List<CatalogItem>,
+    trendingItems: List<CatalogItem>,
+    popularMovies: List<CatalogItem>,
+    popularSeries: List<CatalogItem>,
+    loading: Boolean,
+    error: String,
+    onItemClick: (CatalogItem) -> Unit,
+    onPlay: (CatalogItem) -> Unit,
+    onNavigate: (String) -> Unit
+) {
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        item {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(
+                        horizontal = 16.dp,
+                        vertical = 14.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    "Reel",
+                    color = Color.White,
+                    fontSize = 27.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+
+                Text(
+                    "Nest",
+                    color = RN_RED,
+                    fontSize = 27.sp,
+                    fontWeight = FontWeight.ExtraBold
+                )
+
+                Spacer(Modifier.weight(1f))
+
+                IconButton(
+                    onClick = {
+                        onNavigate("SEARCH")
+                    }
+                ) {
+                    Icon(
+                        Icons.Default.Search,
+                        contentDescription = "Search",
+                        tint = Color.White
+                    )
+                }
+            }
+        }
+
+        if (loading) {
+            item {
+                ReelNestLoading()
+            }
+        } else {
+            item {
+                ReelNestHero(
+                    item = featuredMovies.firstOrNull()
+                        ?: trendingItems.firstOrNull(),
+                    onPlay = onPlay,
+                    onDetails = onItemClick
+                )
+            }
+
+            item {
+                ReelNestContentRow(
+                    title = "Trending This Week",
+                    items = trendingItems,
+                    onItemClick = onItemClick
+                )
+            }
+
+            item {
+                ReelNestContentRow(
+                    title = "Popular Movies",
+                    items = popularMovies,
+                    onItemClick = onItemClick,
+                    onSeeAll = {
+                        onNavigate("MOVIES")
+                    }
+                )
+            }
+
+            item {
+                ReelNestContentRow(
+                    title = "Popular Series",
+                    items = popularSeries,
+                    onItemClick = onItemClick,
+                    onSeeAll = {
+                        onNavigate("SERIES")
+                    }
+                )
+            }
+
+            item {
+                ReelNestSectionTitle("Explore ReelNest")
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp),
+                    horizontalArrangement =
+                        Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = {
+                            onNavigate("ANIME")
+                        },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = RN_RED
+                        ),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Anime")
+                    }
+
+                    OutlinedButton(
+                        onClick = {
+                            onNavigate("FRANCHISES")
+                        },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text(
+                            "Franchises",
                             color = Color.White
                         )
                     }
@@ -4393,10 +4525,7 @@ private fun HomeScreen(
                         },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(
-                            "History",
-                            color = Color.White
-                        )
+                        Text("History", color = Color.White)
                     }
 
                     OutlinedButton(
@@ -4405,10 +4534,7 @@ private fun HomeScreen(
                         },
                         modifier = Modifier.weight(1f)
                     ) {
-                        Text(
-                            "Add-ons",
-                            color = Color.White
-                        )
+                        Text("Add-ons", color = Color.White)
                     }
                 }
             }
@@ -4425,7 +4551,6 @@ private fun HomeScreen(
         }
     }
 }
-
 @Composable
 private fun DiscoverScreen(
     onItemClick: (CatalogItem) -> Unit
@@ -4656,13 +4781,3 @@ private fun SearchScreen(
         }
     }
 }
-
-
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(RN_DARK)
-    ) {
-        
-
-        
