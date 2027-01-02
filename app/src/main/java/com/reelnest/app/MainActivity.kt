@@ -1448,6 +1448,7 @@ private fun ReelNestPoster(
                 AsyncImage(
                     model = item.poster,
                     contentDescription = item.name,
+
                     modifier = Modifier.fillMaxSize(),
                     contentScale = ContentScale.Crop
                 )
@@ -1656,6 +1657,8 @@ private fun ReelNestHero(
                         contentDescription = null
                     )
                     Text("Watch")
+                }
+
                 }
 
                 OutlinedButton(
@@ -1930,6 +1933,10 @@ private fun AnimeHubScreen(
         mutableStateOf(false)
     }
 
+    var showAdultContent by remember {
+        mutableStateOf(false)
+    }
+
     var adultConfirmed by remember {
         mutableStateOf(
             preferences(context).getBoolean(
@@ -1968,101 +1975,124 @@ private fun AnimeHubScreen(
         loading = false
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(RN_DARK)
-    ) {
-        ReelNestHeader(
-            title = "Anime Hub",
-            subtitle = "Explore anime series and movies",
-            onBack = onBack
-        )
-
-        if (loading) {
-            ReelNestLoading("Loading Anime Hub...")
-        } else if (error.isNotBlank() && latestAnime.isEmpty()) {
-            ReelNestEmptyState(
-                title = "Anime could not load",
-                description = error,
-                actionText = "Retry",
-                onAction = {
-                    latestAnime = emptyList()
-                    highestRated = emptyList()
-                    animeMovies = emptyList()
-                    loading = true
+    if (showAdultContent) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(RN_DARK)
+        ) {
+            ReelNestHeader(
+                title = "18+ Anime",
+                subtitle = "Adults-only category",
+                onBack = {
+                    showAdultContent = false
                 }
             )
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize()
-            ) {
-                item {
-                    ReelNestContentRow(
-                        title = "Latest Anime",
-                        items = latestAnime,
-                        onItemClick = onItemClick
-                    )
-                }
 
-                item {
-                    ReelNestContentRow(
-                        title = "Highest-Rated Anime",
-                        items = highestRated,
-                        onItemClick = onItemClick
-                    )
-                }
+            ReelNestEmptyState(
+                title = "Adult catalogue unavailable",
+                description = "The current ReelNest build does not have a configured provider for this category. Your normal anime catalogue remains available."
+            )
+        }
+    } else {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(RN_DARK)
+        ) {
+            ReelNestHeader(
+                title = "Anime Hub",
+                subtitle = "Explore anime series and movies",
+                onBack = onBack
+            )
 
-                item {
-                    ReelNestContentRow(
-                        title = "Anime Movies",
-                        items = animeMovies,
-                        onItemClick = onItemClick
-                    )
-                }
-
-                item {
-                    ReelNestSectionTitle(
-                        title = "Adults Only",
-                        subtitle = "Separate 18+ category"
-                    )
-
-                    Card(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp),
-                        colors = CardDefaults.cardColors(
-                            containerColor = RN_CARD
+            if (loading) {
+                ReelNestLoading("Loading Anime Hub...")
+            } else if (error.isNotBlank() && latestAnime.isEmpty()) {
+                ReelNestEmptyState(
+                    title = "Anime could not load",
+                    description = error,
+                    actionText = "Retry",
+                    onAction = {
+                        loading = true
+                        error = ""
+                    }
+                )
+            } else {
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    item {
+                        ReelNestContentRow(
+                            title = "Latest Anime",
+                            items = latestAnime,
+                            onItemClick = onItemClick
                         )
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp)
+                    }
+
+                    item {
+                        ReelNestContentRow(
+                            title = "Highest-Rated Anime",
+                            items = highestRated,
+                            onItemClick = onItemClick
+                        )
+                    }
+
+                    item {
+                        ReelNestContentRow(
+                            title = "Anime Movies",
+                            items = animeMovies,
+                            onItemClick = onItemClick
+                        )
+                    }
+
+                    item {
+                        ReelNestSectionTitle(
+                            title = "Adults Only",
+                            subtitle = "Separate 18+ category"
+                        )
+
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = RN_CARD
+                            )
                         ) {
-                            Text(
-                                "18+ Content",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold
-                            )
-
-                            Spacer(Modifier.height(6.dp))
-
-                            Text(
-                                "This category is hidden by default and is separate from normal anime browsing.",
-                                color = Color.LightGray,
-                                fontSize = 12.sp
-                            )
-
-                            Spacer(Modifier.height(12.dp))
-
-                            Button(
-                                onClick = {
-                                    showAdultCategory = true
-                                },
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = RN_RED
-                                )
+                            Column(
+                                modifier = Modifier.padding(16.dp)
                             ) {
-                                Text("Open 18+ category")
+                                Text(
+                                    "18+ Content",
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold
+                                )
+
+                                Spacer(Modifier.height(6.dp))
+
+                                Text(
+                                    "This category is hidden by default and is separate from normal anime browsing.",
+                                    color = Color.LightGray,
+                                    fontSize = 12.sp
+                                )
+
+                                Spacer(Modifier.height(12.dp))
+
+                                Button(
+                                    onClick = {
+                                        if (adultConfirmed) {
+                                            showAdultContent = true
+                                        } else {
+                                            showAdultCategory = true
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = RN_RED
+                                    )
+                                ) {
+                                    Text("Open 18+ category")
+                                }
                             }
                         }
                     }
@@ -2103,6 +2133,7 @@ private fun AnimeHubScreen(
                             .apply()
 
                         showAdultCategory = false
+                        showAdultContent = true
                     }
                 ) {
                     Text(
@@ -2124,11 +2155,6 @@ private fun AnimeHubScreen(
                 }
             }
         )
-    }
-
-    if (adultConfirmed && showAdultCategory) {
-        // Adult category content will be added in the dedicated
-        // age-gated screen implementation.
     }
 }
 
@@ -2374,9 +2400,8 @@ private fun ReelNestDetailScreen(
 
         loading = false
     }
-}
 
-    LaunchedEffect(item.id, selectedSeason) {
+    LaunchedEffect(item.id, item.type, selectedSeason) {
         if (item.type != "tv") return@LaunchedEffect
 
         try {
@@ -2535,17 +2560,37 @@ private fun ReelNestDetailScreen(
                             }
                         }
 
+                        if (details.imdbId.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+
+                            OutlinedButton(
+                                onClick = {
+                                    val imdbUrl =
+                                        "https://www.imdb.com/title/${details.imdbId}/"
+
+                                    context.startActivity(
+                                        Intent(
+                                            Intent.ACTION_VIEW,
+                                            Uri.parse(imdbUrl)
+                                        )
+                                    )
+                                }
+                            ) {
+                                Text("View on IMDb")
+                            }
+                        }
+
                         if (details.trailer.isNotBlank()) {
                             Spacer(Modifier.height(8.dp))
 
                             OutlinedButton(
                                 onClick = {
-                                    val intent = Intent(
-                                        Intent.ACTION_VIEW,
-                                        Uri.parse(details.trailer)
+                                    context.startActivity(
+                                        Intent(
+                                            Intent.ACTION_VIEW,
+                                            Uri.parse(details.trailer)
+                                        )
                                     )
-
-                                    context.startActivity(intent)
                                 }
                             ) {
                                 Icon(
@@ -4211,12 +4256,7 @@ private fun HomeScreen(
     onPlay: (CatalogItem) -> Unit,
     onNavigate: (String) -> Unit
 ) {
-
-    LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(RN_DARK)
-    ) {
+    
         item {
             Row(
                 modifier = Modifier
@@ -4618,3 +4658,11 @@ private fun SearchScreen(
 }
 
 
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(RN_DARK)
+    ) {
+        
+
+        
